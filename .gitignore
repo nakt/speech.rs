@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+
+# Model weights and large reference data
+*.gguf
+/models/
+
+# Python
+__pycache__/
+.venv/
