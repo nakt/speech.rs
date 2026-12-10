@@ -202,7 +202,10 @@ The reference data follows the computed values, not these stored tensors.
   2. For each consecutive block of 16 values `d[0..16]`: for `j` in `0 .. 8`, `u1 = 1 - d[j]`, `u2 = d[j+8]`, `radius = sqrt(-2 * ln(u1))`, `theta = 2 * pi * u2`, `d[j] = radius * cos(theta)`, `d[j+8] = radius * sin(theta)` (all float32).
   3. If `L` is not a multiple of 16, the last 16 values (positions `L-16 .. L`) are overwritten with 16 fresh uniform draws that go through the same step 2.
   A chunk with fewer than 16 samples follows a different code path in PyTorch; such chunks are not produced by real audio.
-  This procedure is a description of PyTorch behavior taken from speech.cpp and has not been run here; the reference-data tooling stores both the seed and the noise itself so that a Rust implementation can be checked against it.
+  The reference-data tooling ran this check (see `fixtures/cohere-transcribe2/README.md` and `fixtures/cohere-transcribe2/dither_check.json`):
+  - `torch.randn(L)` from a `torch.Generator` seeded with `manual_seed(L)` is bit-exactly equal to the noise of the official feature extractor.
+  - A re-implementation of the procedure above (mt19937 plus Box-Muller) differs from the official noise by at most about 2e-6, and about 64 % of the values are bit-exactly equal; the difference comes from the `log`, `cos` and `sin` implementations.
+  The reference-data tooling stores both the seed and the noise itself so that a Rust implementation can be checked against it.
 
 ## Encoder
 
@@ -603,8 +606,37 @@ They are outside the scope of the first release and their tensors are listed abo
 
 ## Facts to carry into later work
 
-- The checkpoint contains 24 `num_batches_tracked` tensors of dtype int64; a converter that rejects non-floating-point tensors has to skip them explicitly, because inference does not use them.
-- `preprocessor.featurizer.*` and `aux_ctc.*` are not needed for transcription; whether they are written to the converted file is a converter decision.
+- The checkpoint contains 24 `num_batches_tracked` tensors of dtype int64; inference does not use them, and the converter skips them (see [GGUF file format](#gguf-file-format)).
+- `preprocessor.featurizer.*` and `aux_ctc.*` are not needed for transcription; the converter still writes them as f32.
 - The encoder tensor has up to one more frame than the valid length; any implementation must pass the valid length `ceil(T / 8)` (with `T = L // 160`) to attention and to the convolution module, or compute only over valid frames.
 - Dither noise is part of the official features.
   Whether a production implementation reproduces it is decided in the M1 plan; the reference data stores the seed and the noise.
+
+## GGUF file format
+
+`speech convert <model directory> -o <output.gguf>` converts the official files into one GGUF file that holds the weights, the configuration and the tokenizer.
+The layout is specific to this project and is not compatible with other GGUF consumers.
+The converter reads `model.safetensors`, `config.json`, `processor_config.json`, `generation_config.json` and `tokenizer.json`.
+`fp8_scales.safetensors` and `alignment_tokenizer/` are not read, because they are not used for transcription.
+
+### Tensors
+
+- Tensor names are the names in the official `model.safetensors`, unchanged (see [Tensor inventory](#tensor-inventory)).
+- Every floating-point tensor is written as f32, including `aux_ctc.*` and `preprocessor.featurizer.*`.
+- Exclusion rule: tensors whose name ends in `num_batches_tracked` and whose dtype is int64 are not written.
+  A tensor with that name and another dtype follows the other rules: a floating-point one is written as f32, and any other one stops the conversion.
+  They are int64 scalars that inference does not use; Nano has 24 of them, so the GGUF has the number of safetensors tensors minus 24 (915 of 939).
+- Any other tensor whose dtype is not floating point stops the conversion with an error that names the tensor and its dtype.
+
+### Metadata keys
+
+| Key | Type | Value |
+| --- | --- | --- |
+| `general.architecture` | string | `cohere_asr_v2` |
+| `speech.model_type` | string | `cohere-transcribe2` |
+| `speech.format_version` | u32 | Version of this layout, currently `1`; it changes when the layout changes (for example when quantized weights are added) |
+| `speech.precision` | string | Precision of the weights: `f32` |
+| `speech.cohere_transcribe2.config_json` | string | Content of `config.json`, as is |
+| `speech.cohere_transcribe2.processor_config_json` | string | Content of `processor_config.json`, as is |
+| `speech.cohere_transcribe2.generation_config_json` | string | Content of `generation_config.json`, as is |
+| `speech.cohere_transcribe2.tokenizer_json` | string | Content of `tokenizer.json`, as is |
