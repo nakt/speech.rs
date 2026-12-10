@@ -1,0 +1,9 @@
+[package]
+name = "speech-cohere-transcribe2"
+description = "Cohere Transcribe 2 model implementation for speech.rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

@@ -1,0 +1,14 @@
+[package]
+name = "speech-cli"
+description = "Command-line interface for speech.rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "speech"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
