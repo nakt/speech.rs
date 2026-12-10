@@ -1,0 +1,20 @@
+[project]
+name = "speech-rs-reference"
+version = "0.0.0"
+description = "Reference-data tooling for speech.rs: runs the official Cohere Transcribe 2 Nano implementation and dumps intermediate values."
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "transformers[torch,audio] @ git+https://github.com/huggingface/transformers@c354f11433419623ffe961c10ff62c0293430883",
+    "torch",
+    "numpy",
+    "safetensors",
+]
+
+[dependency-groups]
+dev = ["ruff"]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 100

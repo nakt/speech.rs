@@ -1,0 +1,2 @@
+# Reference data must stay byte-identical on every platform.
+fixtures/** -text

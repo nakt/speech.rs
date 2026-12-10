@@ -1,0 +1,75 @@
+{
+  "audio_chunk_index": [
+    [
+      0,
+      null
+    ]
+  ],
+  "audio_file": "audio/en_clean_short.wav",
+  "batch_path_text": "Congress began funding the Obscenity Initiative in fiscal 2005 and specified that the FBI must devote 10 agents to adult pornography.",
+  "chunks": [
+    {
+      "end_sample": 160320,
+      "generated_ids": [
+        10994,
+        3924,
+        8538,
+        527,
+        693,
+        2799,
+        6626,
+        775,
+        936,
+        2386,
+        1690,
+        548,
+        10343,
+        1982,
+        13888,
+        556,
+        4952,
+        1104,
+        574,
+        527,
+        736,
+        13822,
+        13793,
+        1915,
+        2137,
+        2714,
+        1792,
+        829,
+        1227,
+        546,
+        11055,
+        929,
+        13769,
+        10523,
+        13785,
+        3
+      ],
+      "mel_frames": 1003,
+      "prompt_ids": [
+        13764,
+        7,
+        4,
+        5,
+        222,
+        62
+      ],
+      "seed": 160320,
+      "start_sample": 0,
+      "text": "Congress began funding the Obscenity Initiative in fiscal 2005 and specified that the FBI must devote 10 agents to adult pornography."
+    }
+  ],
+  "language": "en",
+  "mode": "clean",
+  "model_revision": "5c711e69110b7a9759876fe2e1ad4d831ab7bdc8",
+  "name": "en_clean_short",
+  "num_samples": 160320,
+  "sources": [
+    "en_us-1671__row_000110.wav"
+  ],
+  "text": "Congress began funding the Obscenity Initiative in fiscal 2005 and specified that the FBI must devote 10 agents to adult pornography.",
+  "transformers_commit": "c354f11433419623ffe961c10ff62c0293430883"
+}
