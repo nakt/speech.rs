@@ -672,6 +672,14 @@ They are outside the scope of the first release and their tensors are listed abo
   - checking that the token ids and text still match when the Rust encoder output is the input;
   - sharing parts that the decoder and the encoder duplicate, such as RMSNorm;
   - tidying the test helpers duplicated between `tests/decoder.rs` and `tests/common/mod.rs`.
+- `Transcriber` (M4, second half) runs split, mel, encoder and greedy decoding for each chunk and joins the texts.
+  On macOS (release build), `SPEECH_RS_REQUIRE_DATA=1 cargo test --release -p speech-cohere-transcribe2 --test transcribe_reference -- --nocapture` passes: for all six reference audios, the final text and the text of every chunk equal the official ones exactly, and the chunk sample ranges and generated ids also match.
+  The result on Windows is checked by the `model-check` workflow, not recorded here.
+- With the Nano split settings (35 s chunks, 5 s overlap), no chunk shorter than the minimum mel length is produced: every chunk, including the last, is longer than 3200 samples.
+  An audio shorter than the minimum number of samples for the mel features (320 with the default settings) is rejected with an error, because the official normalization gives NaN for it.
+- The decoding of mp3 and m4a and the resampling in `speech-cli` have no official reference, so they are checked only for working behavior, not for equality with the official values.
+  The check is that the converted audio is 16 kHz mono, its length is within 50 ms of the original (the m4a fixture is 448 samples, 28 ms, longer because symphonia 0.6 does not apply gapless information for isomp4), and its normalized cross-correlation with the original 16 kHz audio is at least 0.9 (measured: mp3 0.9995, m4a 0.9913, 22.05 kHz stereo wav 0.9995).
+  Transcribing these inputs with the real weights gave the same text as the official one on macOS, but that is not an acceptance criterion.
 
 ## GGUF file format
 
