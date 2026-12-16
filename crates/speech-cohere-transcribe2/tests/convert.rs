@@ -3,7 +3,7 @@ use std::path::Path;
 
 use safetensors::tensor::{Dtype, TensorView};
 use speech_cohere_transcribe2::gguf::{
-    FORMAT_VERSION, KEY_CONFIG_JSON, KEY_FORMAT_VERSION, KEY_GENERATION_CONFIG_JSON,
+    FORMAT_VERSION, GgufError, KEY_CONFIG_JSON, KEY_FORMAT_VERSION, KEY_GENERATION_CONFIG_JSON,
     KEY_MODEL_TYPE, KEY_PROCESSOR_CONFIG_JSON, KEY_TOKENIZER_JSON, MODEL_TYPE,
 };
 use speech_cohere_transcribe2::{ConvertError, GgufModel, Precision, convert_to_gguf};
@@ -173,4 +173,42 @@ fn writes_scalar_float_tensor_with_shape_one() {
     let t = model.tensor("encoder.scale").unwrap();
     assert_eq!(t.dims(), &[1]);
     assert_eq!(t.to_vec1::<f32>().unwrap(), vec![2.5]);
+}
+
+fn write_header_only_gguf(path: &Path, model_type: &str, version: u32) {
+    use candle_core::quantized::gguf_file::{Value, write};
+    let model_type = Value::String(model_type.to_string());
+    let version = Value::U32(version);
+    let mut file = std::fs::File::create(path).unwrap();
+    write(
+        &mut file,
+        &[
+            (KEY_MODEL_TYPE, &model_type),
+            (KEY_FORMAT_VERSION, &version),
+        ],
+        &[],
+    )
+    .unwrap();
+}
+
+#[test]
+fn open_rejects_other_model_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("other.gguf");
+    write_header_only_gguf(&path, "other-model", FORMAT_VERSION);
+    let err = GgufModel::open(&path).err().expect("must fail");
+    assert!(
+        matches!(err, GgufError::UnsupportedModelType { .. }),
+        "{err}"
+    );
+    assert!(err.to_string().contains("other-model"));
+}
+
+#[test]
+fn open_rejects_other_format_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("future.gguf");
+    write_header_only_gguf(&path, MODEL_TYPE, FORMAT_VERSION + 1);
+    let err = GgufModel::open(&path).err().expect("must fail");
+    assert!(matches!(err, GgufError::UnsupportedVersion { .. }), "{err}");
 }
