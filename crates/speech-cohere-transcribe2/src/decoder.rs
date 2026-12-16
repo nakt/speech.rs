@@ -4,8 +4,12 @@
 //! `docs/models/cohere-transcribe2.md` ("Decoder").
 //! Everything is computed in f32 with `candle-core` only.
 
+use std::sync::Arc;
+
+use candle_core::quantized::{QMatMul, QTensor};
 use candle_core::{D, DType, Device, Tensor};
 
+use crate::encoder::Matrix;
 use crate::gguf::{GgufError, GgufModel, KEY_CONFIG_JSON, KEY_GENERATION_CONFIG_JSON};
 
 const PREFIX: &str = "transf_decoder._decoder.";
@@ -233,10 +237,10 @@ impl DecoderConfig {
 }
 
 struct Attention {
-    q_proj: Tensor,
-    k_proj: Tensor,
-    v_proj: Tensor,
-    o_proj: Tensor,
+    q_proj: Matrix,
+    k_proj: Matrix,
+    v_proj: Matrix,
+    o_proj: Matrix,
     q_norm: Tensor,
     k_norm: Tensor,
 }
@@ -247,15 +251,56 @@ struct Layer {
     cross_norm: Tensor,
     cross_attention: Attention,
     ffn_norm: Tensor,
-    gate_proj: Tensor,
-    up_proj: Tensor,
-    down_proj: Tensor,
+    gate_proj: Matrix,
+    up_proj: Matrix,
+    down_proj: Matrix,
+}
+
+/// The token embedding, looked up by token id.
+enum Embedding {
+    F32(Tensor),
+    Quantized(QMatMul),
+}
+
+impl Embedding {
+    /// Rows for `ids`, shape (ids, hidden size).
+    fn lookup(&self, ids: &Tensor) -> candle_core::Result<Tensor> {
+        match self {
+            Self::F32(table) => table.index_select(ids, 0),
+            Self::Quantized(table) => table.embedding(ids),
+        }
+    }
+}
+
+/// A weight handed to the decoder: f32 values, or a Q8_0 tensor kept quantized.
+#[doc(hidden)]
+pub enum Weight {
+    F32(Tensor),
+    Quantized(Arc<QTensor>),
+}
+
+impl Weight {
+    fn dims(&self) -> Vec<usize> {
+        match self {
+            Self::F32(t) => t.dims().to_vec(),
+            Self::Quantized(q) => q.shape().dims().to_vec(),
+        }
+    }
+
+    fn into_f32(self) -> candle_core::Result<Tensor> {
+        match self {
+            Self::F32(t) => t.to_dtype(DType::F32),
+            Self::Quantized(q) => q.dequantize(&Device::Cpu),
+        }
+    }
 }
 
 /// The decoder weights and hyperparameters.
 pub struct Decoder {
     config: DecoderConfig,
-    embedding: Tensor,
+    embedding: Embedding,
+    /// The embedding as the output projection, (vocabulary size, hidden size).
+    logits: Matrix,
     layers: Vec<Layer>,
     final_norm: Tensor,
 }
@@ -275,26 +320,48 @@ impl DecoderState {
     }
 }
 
-fn fetch<F>(get: &mut F, name: &str, shape: &[usize]) -> Result<Tensor, DecoderError>
+fn fetch_weight<F>(get: &mut F, name: &str, shape: &[usize]) -> Result<Weight, DecoderError>
 where
-    F: FnMut(&str) -> Option<Tensor>,
+    F: FnMut(&str) -> Option<Weight>,
 {
-    let tensor = get(name).ok_or_else(|| DecoderError::MissingTensor(name.to_string()))?;
-    if tensor.dims() != shape {
+    let weight = get(name).ok_or_else(|| DecoderError::MissingTensor(name.to_string()))?;
+    if weight.dims() != shape {
         return Err(DecoderError::TensorShape {
             name: name.to_string(),
             expected: shape.to_vec(),
-            found: tensor.dims().to_vec(),
+            found: weight.dims(),
         });
     }
-    Ok(tensor.to_dtype(DType::F32)?)
+    Ok(weight)
+}
+
+/// Fetches a weight that is always computed in f32 (norms).
+fn fetch<F>(get: &mut F, name: &str, shape: &[usize]) -> Result<Tensor, DecoderError>
+where
+    F: FnMut(&str) -> Option<Weight>,
+{
+    Ok(fetch_weight(get, name, shape)?.into_f32()?)
+}
+
+/// Fetches a 2-D weight of a linear layer as a [`Matrix`].
+fn fetch_matrix<F>(get: &mut F, name: &str, shape: &[usize]) -> Result<Matrix, DecoderError>
+where
+    F: FnMut(&str) -> Option<Weight>,
+{
+    Ok(match fetch_weight(get, name, shape)? {
+        Weight::F32(t) => Matrix::F32(t.to_dtype(DType::F32)?.t()?),
+        Weight::Quantized(q) => Matrix::Quantized(QMatMul::from_arc(q)?),
+    })
 }
 
 impl Decoder {
     /// Builds the decoder from a converted GGUF file.
     pub fn from_gguf(model: &GgufModel) -> Result<Self, DecoderError> {
         let config = DecoderConfig::from_config_json(model.string(KEY_CONFIG_JSON)?)?;
-        Self::from_tensors(config, |name| model.tensor(name).ok())
+        Self::from_weights(config, |name| match model.qtensor(name) {
+            Ok(Some(q)) => Some(Weight::Quantized(q)),
+            _ => model.tensor(name).ok().map(Weight::F32),
+        })
     }
 
     /// Builds the decoder from a configuration and a lookup from official tensor names to tensors.
@@ -303,25 +370,44 @@ impl Decoder {
     where
         F: FnMut(&str) -> Option<Tensor>,
     {
+        Self::from_weights(config, |name| get(name).map(Weight::F32))
+    }
+
+    /// Like [`Decoder::from_tensors`], where a weight may be a quantized tensor.
+    #[doc(hidden)]
+    pub fn from_weights<F>(config: DecoderConfig, mut get: F) -> Result<Self, DecoderError>
+    where
+        F: FnMut(&str) -> Option<Weight>,
+    {
         let h = config.hidden_size;
         let hd = config.head_dim;
         let q_dim = config.num_attention_heads * hd;
         let kv_dim = config.num_key_value_heads * hd;
         let get = &mut get;
-        let embedding = fetch(
+        let (embedding, logits) = match fetch_weight(
             get,
             &format!("{PREFIX}embedding.token_embedding.weight"),
             &[config.vocab_size, h],
-        )?;
+        )? {
+            Weight::F32(t) => {
+                let table = t.to_dtype(DType::F32)?;
+                let logits = Matrix::F32(table.t()?);
+                (Embedding::F32(table), logits)
+            }
+            Weight::Quantized(q) => (
+                Embedding::Quantized(QMatMul::from_arc(q.clone())?),
+                Matrix::Quantized(QMatMul::from_arc(q)?),
+            ),
+        };
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for i in 0..config.num_hidden_layers {
             let p = format!("{PREFIX}layers.{i}.");
             let mut attention = |name: &str, kv: usize| -> Result<Attention, DecoderError> {
                 Ok(Attention {
-                    q_proj: fetch(get, &format!("{p}{name}.q_proj.weight"), &[q_dim, h])?,
-                    k_proj: fetch(get, &format!("{p}{name}.k_proj.weight"), &[kv, h])?,
-                    v_proj: fetch(get, &format!("{p}{name}.v_proj.weight"), &[kv, h])?,
-                    o_proj: fetch(get, &format!("{p}{name}.o_proj.weight"), &[h, q_dim])?,
+                    q_proj: fetch_matrix(get, &format!("{p}{name}.q_proj.weight"), &[q_dim, h])?,
+                    k_proj: fetch_matrix(get, &format!("{p}{name}.k_proj.weight"), &[kv, h])?,
+                    v_proj: fetch_matrix(get, &format!("{p}{name}.v_proj.weight"), &[kv, h])?,
+                    o_proj: fetch_matrix(get, &format!("{p}{name}.o_proj.weight"), &[h, q_dim])?,
                     q_norm: fetch(get, &format!("{p}{name}.q_norm.weight"), &[hd])?,
                     k_norm: fetch(get, &format!("{p}{name}.k_norm.weight"), &[hd])?,
                 })
@@ -335,15 +421,16 @@ impl Decoder {
                 cross_norm: fetch(get, &format!("{p}cross_norm.weight"), &[h])?,
                 cross_attention,
                 ffn_norm: fetch(get, &format!("{p}ffn_norm.weight"), &[h])?,
-                gate_proj: fetch(get, &format!("{p}ffn.gate_proj.weight"), &[ffn, h])?,
-                up_proj: fetch(get, &format!("{p}ffn.up_proj.weight"), &[ffn, h])?,
-                down_proj: fetch(get, &format!("{p}ffn.down_proj.weight"), &[h, ffn])?,
+                gate_proj: fetch_matrix(get, &format!("{p}ffn.gate_proj.weight"), &[ffn, h])?,
+                up_proj: fetch_matrix(get, &format!("{p}ffn.up_proj.weight"), &[ffn, h])?,
+                down_proj: fetch_matrix(get, &format!("{p}ffn.down_proj.weight"), &[h, ffn])?,
             });
         }
         let final_norm = fetch(get, &format!("{PREFIX}final_norm.weight"), &[h])?;
         Ok(Self {
             config,
             embedding,
+            logits,
             layers,
             final_norm,
         })
@@ -407,12 +494,16 @@ impl Decoder {
         let mut cross = Vec::with_capacity(self.layers.len());
         for layer in &self.layers {
             let a = &layer.cross_attention;
-            let k =
-                linear(&enc, &a.k_proj)?.reshape((frames, c.num_attention_heads, c.head_dim))?;
+            let k = a
+                .k_proj
+                .forward(&enc)?
+                .reshape((frames, c.num_attention_heads, c.head_dim))?;
             let k = rms_norm(&k, &a.k_norm, c.rms_norm_eps)?
                 .transpose(0, 1)?
                 .contiguous()?;
-            let v = linear(&enc, &a.v_proj)?
+            let v = a
+                .v_proj
+                .forward(&enc)?
                 .reshape((frames, c.num_attention_heads, c.head_dim))?
                 .transpose(0, 1)?
                 .contiguous()?;
@@ -448,9 +539,9 @@ impl Decoder {
         }
         let n = tokens.len();
         let past = state.cached_tokens;
-        let device = self.embedding.device();
+        let device = &Device::Cpu;
         let ids = Tensor::from_slice(tokens, n, device)?;
-        let mut x = self.embedding.index_select(&ids, 0)?;
+        let mut x = self.embedding.lookup(&ids)?;
         let (cos, sin) = rope_tables(c, past, n, device)?;
         let mask = causal_mask(past, n, device)?;
         let rep = c.num_attention_heads / c.num_key_value_heads;
@@ -460,9 +551,18 @@ impl Decoder {
             // Self-attention.
             let a = &layer.self_attention;
             let normed = rms_norm(&x, &layer.self_norm, c.rms_norm_eps)?;
-            let q = linear(&normed, &a.q_proj)?.reshape((n, c.num_attention_heads, c.head_dim))?;
-            let k = linear(&normed, &a.k_proj)?.reshape((n, c.num_key_value_heads, c.head_dim))?;
-            let v = linear(&normed, &a.v_proj)?.reshape((n, c.num_key_value_heads, c.head_dim))?;
+            let q = a
+                .q_proj
+                .forward(&normed)?
+                .reshape((n, c.num_attention_heads, c.head_dim))?;
+            let k = a
+                .k_proj
+                .forward(&normed)?
+                .reshape((n, c.num_key_value_heads, c.head_dim))?;
+            let v = a
+                .v_proj
+                .forward(&normed)?
+                .reshape((n, c.num_key_value_heads, c.head_dim))?;
             let q = apply_rope(&rms_norm(&q, &a.q_norm, c.rms_norm_eps)?, &cos, &sin)?;
             let k = apply_rope(&rms_norm(&k, &a.k_norm, c.rms_norm_eps)?, &cos, &sin)?;
             let q = q.transpose(0, 1)?.contiguous()?;
@@ -475,25 +575,28 @@ impl Decoder {
             let k_rep = repeat_kv(&k_all, rep)?;
             let v_rep = repeat_kv(&v_all, rep)?;
             let attn = attend(&q, &k_rep, &v_rep, Some(&mask), c.head_dim)?;
-            x = (&x + linear(&attn_to_rows(&attn, n)?, &a.o_proj)?)?;
+            x = (&x + a.o_proj.forward(&attn_to_rows(&attn, n)?)?)?;
             new_kv.push((k_all, v_all));
 
             // Cross-attention over the encoder frames, without a mask.
             let a = &layer.cross_attention;
             let normed = rms_norm(&x, &layer.cross_norm, c.rms_norm_eps)?;
-            let q = linear(&normed, &a.q_proj)?.reshape((n, c.num_attention_heads, c.head_dim))?;
+            let q = a
+                .q_proj
+                .forward(&normed)?
+                .reshape((n, c.num_attention_heads, c.head_dim))?;
             let q = rms_norm(&q, &a.q_norm, c.rms_norm_eps)?
                 .transpose(0, 1)?
                 .contiguous()?;
             let (ck, cv) = &state.cross[i];
             let attn = attend(&q, ck, cv, None, c.head_dim)?;
-            x = (&x + linear(&attn_to_rows(&attn, n)?, &a.o_proj)?)?;
+            x = (&x + a.o_proj.forward(&attn_to_rows(&attn, n)?)?)?;
 
             // SwiGLU feed-forward.
             let normed = rms_norm(&x, &layer.ffn_norm, c.rms_norm_eps)?;
-            let gate = silu(&linear(&normed, &layer.gate_proj)?)?;
-            let up = linear(&normed, &layer.up_proj)?;
-            x = (&x + linear(&(gate * up)?, &layer.down_proj)?)?;
+            let gate = silu(&layer.gate_proj.forward(&normed)?)?;
+            let up = layer.up_proj.forward(&normed)?;
+            x = (&x + layer.down_proj.forward(&(gate * up)?)?)?;
         }
 
         for (slot, kv) in state.self_kv.iter_mut().zip(new_kv) {
@@ -501,7 +604,7 @@ impl Decoder {
         }
         state.cached_tokens += n;
         let x = rms_norm(&x, &self.final_norm, c.rms_norm_eps)?;
-        Ok(linear(&x, &self.embedding)?)
+        Ok(self.logits.forward(&x)?)
     }
 }
 
@@ -514,11 +617,6 @@ fn argmax_first(values: &[f32]) -> u32 {
         }
     }
     best as u32
-}
-
-/// `x @ weight^T` for a weight of shape (out, in).
-fn linear(x: &Tensor, weight: &Tensor) -> candle_core::Result<Tensor> {
-    x.matmul(&weight.t()?)
 }
 
 /// `x * rsqrt(mean(x^2) + eps) * weight` over the last dimension.
