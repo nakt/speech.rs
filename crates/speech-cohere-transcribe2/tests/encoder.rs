@@ -7,7 +7,9 @@ use std::time::Instant;
 
 use candle_core::{DType, Device, Tensor};
 use speech_cohere_transcribe2::encoder::{check_mel_input, depthwise_conv1d, encoder_frames};
-use speech_cohere_transcribe2::{Encoder, EncoderError, GgufModel, MelConfig, configs_from_gguf};
+use speech_cohere_transcribe2::{
+    Encoder, EncoderError, GgufModel, MelConfig, configs_from_gguf, log_mel_spectrogram,
+};
 
 const AUDIOS: [&str; 3] = ["ja_verbatim_short", "en_clean_short", "ja_verbatim_long"];
 const REL_TOLERANCE: f64 = 1.12e-4;
@@ -19,7 +21,6 @@ const MAX_TOLERANCE: f64 = 1e-3;
 /// does not use.
 struct Loaded {
     encoder: Encoder,
-    #[allow(dead_code)]
     mel_config: MelConfig,
 }
 
@@ -298,6 +299,97 @@ fn encoder_matches_the_official_output_in_every_layer() {
         println!("worst over chunks, {name}: rel {rel:e} max/ref_max {max:e}");
     }
     println!("encoder comparison took {:?}", started.elapsed());
+    assert!(
+        failures.is_empty(),
+        "over the tolerance:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// The samples of one chunk of an audio file, cut out with `start_sample` and `end_sample`.
+fn chunk_samples(audio: &str, index: usize) -> Vec<f32> {
+    let dir = common::fixtures_dir();
+    let meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join(format!("{audio}.json"))).unwrap()).unwrap();
+    let wav =
+        speech_core::read_wav_16k_mono(dir.join(meta["audio_file"].as_str().unwrap())).unwrap();
+    let chunk = &meta["chunks"].as_array().unwrap()[index];
+    let start = chunk["start_sample"].as_u64().unwrap() as usize;
+    let end = chunk["end_sample"].as_u64().unwrap() as usize;
+    wav[start..end].to_vec()
+}
+
+#[test]
+fn encoder_matches_the_official_output_from_the_rust_mel() {
+    let Some(loaded) = LOADED.as_ref() else {
+        eprintln!("skipping: the converted GGUF is not available");
+        return;
+    };
+    let Some(large) = common::large_data_dir() else {
+        eprintln!("skipping: the large reference data is not available");
+        return;
+    };
+    let n_mels = loaded.encoder.config().num_mel_bins;
+    let started = Instant::now();
+    let mut failures = Vec::new();
+    let mut worst: std::collections::BTreeMap<String, (f64, f64)> = Default::default();
+    for chunk in chunks() {
+        let Chunk {
+            audio,
+            index,
+            valid_frames,
+        } = chunk;
+        let samples = chunk_samples(audio, index);
+        let features = log_mel_spectrogram(&samples, &loaded.mel_config).unwrap();
+        assert_eq!(features.valid_frames, valid_frames, "{audio} chunk{index}");
+        let reference_file = large.join(format!("{audio}.safetensors"));
+        let (mask, _) = common::read_i32_tensor(
+            &reference_file,
+            &format!("chunk{index}.encoder.attention_mask"),
+        );
+        let expected_frames = encoder_frames(valid_frames, 8);
+        assert_eq!(
+            mask.iter().filter(|&&m| m == 1).count(),
+            expected_frames,
+            "{audio} chunk{index}: valid frames in the mask"
+        );
+        let trace = loaded
+            .encoder
+            .forward_trace(&features.mel, features.valid_frames, n_mels)
+            .unwrap();
+        let mut named: Vec<(String, &Tensor)> =
+            vec![("encoder.subsampler".to_string(), &trace.subsampler)];
+        for (i, layer) in trace.layers.iter().enumerate() {
+            named.push((format!("encoder.layers.{i}"), layer));
+        }
+        named.push(("encoder.out_norm".to_string(), &trace.out_norm));
+        named.push(("encoder_bridge".to_string(), &trace.bridge));
+        for (name, tensor) in named {
+            let (reference, ref_shape) =
+                common::read_f32_tensor(&reference_file, &format!("chunk{index}.{name}"));
+            let width = *ref_shape.last().unwrap();
+            assert_eq!(
+                tensor.dims(),
+                &[expected_frames, width],
+                "{audio} chunk{index} {name}"
+            );
+            let got = tensor.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let (rel, max) = errors(&got, &reference[..expected_frames * width]);
+            println!("{audio} chunk{index} {name} (rust mel): rel {rel:e} max/ref_max {max:e}");
+            let entry = worst.entry(name.clone()).or_insert((0.0, 0.0));
+            entry.0 = entry.0.max(rel);
+            entry.1 = entry.1.max(max);
+            if !(rel <= REL_TOLERANCE && max <= MAX_TOLERANCE) {
+                failures.push(format!(
+                    "{audio} chunk{index} {name}: rel {rel:e} (limit {REL_TOLERANCE:e}), max/ref_max {max:e} (limit {MAX_TOLERANCE:e})"
+                ));
+            }
+        }
+    }
+    for (name, (rel, max)) in &worst {
+        println!("worst over chunks (rust mel), {name}: rel {rel:e} max/ref_max {max:e}");
+    }
+    println!("end-to-end comparison took {:?}", started.elapsed());
     assert!(
         failures.is_empty(),
         "over the tolerance:\n{}",
