@@ -294,7 +294,7 @@ impl Decoder {
     /// Builds the decoder from a converted GGUF file.
     pub fn from_gguf(model: &GgufModel) -> Result<Self, DecoderError> {
         let config = DecoderConfig::from_config_json(model.string(KEY_CONFIG_JSON)?)?;
-        Self::from_tensors(config, |name| model.tensor(name).ok().cloned())
+        Self::from_tensors(config, |name| model.tensor(name).ok())
     }
 
     /// Builds the decoder from a configuration and a lookup from official tensor names to tensors.
