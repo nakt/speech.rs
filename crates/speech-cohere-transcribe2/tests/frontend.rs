@@ -156,9 +156,14 @@ fn too_short_input_is_an_error() {
 
 #[test]
 fn invalid_config_is_an_error() {
+    // 4000 is a multiple of the hop length, the case where an odd n_fft used to panic.
     let samples = vec![0.1f32; 4000];
     let defaults = MelConfig::default();
     let cases = [
+        MelConfig {
+            n_fft: 511,
+            ..defaults.clone()
+        },
         MelConfig {
             win_length: 513,
             ..defaults.clone()

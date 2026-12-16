@@ -57,6 +57,9 @@ impl MelConfig {
             "sample_rate must be positive"
         } else if self.n_fft == 0 {
             "n_fft must be positive"
+        } else if !self.n_fft.is_multiple_of(2) {
+            // The padding of n_fft / 2 on each side leaves the last frame one sample short.
+            "n_fft must be even"
         } else if self.win_length == 0 {
             "win_length must be positive"
         } else if self.win_length > self.n_fft {
