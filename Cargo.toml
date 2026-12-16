@@ -19,3 +19,8 @@ anyhow = "1"
 tempfile = "3"
 hound = "3.5.1"
 realfft = "3.5.1"
+
+# Optimize the dependencies (candle matrix products and convolutions) in the dev profile,
+# while the crates of this workspace stay unoptimized and easy to debug.
+[profile.dev.package."*"]
+opt-level = 3
