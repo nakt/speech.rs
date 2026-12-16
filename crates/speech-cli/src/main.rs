@@ -30,12 +30,14 @@ enum Command {
 #[derive(Clone, Copy, ValueEnum)]
 enum PrecisionArg {
     F32,
+    Q8,
 }
 
 impl From<PrecisionArg> for Precision {
     fn from(value: PrecisionArg) -> Self {
         match value {
             PrecisionArg::F32 => Precision::F32,
+            PrecisionArg::Q8 => Precision::Q8_0,
         }
     }
 }
