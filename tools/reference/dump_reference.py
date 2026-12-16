@@ -12,6 +12,10 @@ Usage: `uv run --project tools/reference --python 3.12 python tools/reference/du
 `--cases-only` writes only the data that needs no model weights (the split cases, the join cases and
 the table of letters) and leaves the audios, the mel features and the large data untouched.
 
+`--audio-formats-only` writes only the audios in other formats (mp3, m4a and a 22.05 kHz stereo wav)
+made from `audio/en_clean_short.wav`, to check the audio conversion of the CLI. Neither the model
+nor the large data is touched.
+
 With `--tokenizer-only`, only `tokenizer.json` and `tokenizer_reference.json` are written to the
 fixtures. The model weights are not loaded and the large reference data is not rewritten.
 
@@ -33,8 +37,10 @@ import wave
 from importlib import metadata
 from pathlib import Path
 
+import av
 import numpy as np
 import torch
+import torchaudio
 from huggingface_hub import hf_hub_download, snapshot_download
 from safetensors.torch import save_file
 from transformers import AutoProcessor, CohereAsrV2ForConditionalGeneration
@@ -159,6 +165,72 @@ def write_wav(path: Path, samples: np.ndarray) -> None:
         w.setsampwidth(2)
         w.setframerate(SAMPLE_RATE)
         w.writeframes(samples.astype("<i2").tobytes())
+
+
+# Audios in other formats, all made from `audio/en_clean_short.wav` by `write_audio_formats`.
+# `rate` is the sampling rate of the output, `encoder` is the PyAV codec name (None for a wav).
+# The two channels hold the same values.
+AUDIO_FORMATS_SOURCE = "en_clean_short"
+AUDIO_FORMATS = [
+    {"file": "en_clean_short.mp3", "rate": 44100, "encoder": "libmp3lame", "bit_rate": 128_000},
+    {"file": "en_clean_short.m4a", "rate": 48000, "encoder": "aac", "bit_rate": 128_000},
+    {"file": "en_clean_short_22k_stereo.wav", "rate": 22050, "encoder": None},
+]
+
+
+def resample_stereo(samples: np.ndarray, rate: int) -> np.ndarray:
+    """Resample 16 kHz int16 mono to `rate` as float32 in [-1, 1) and duplicate it to 2 channels."""
+    mono = torch.from_numpy(samples.astype(np.float32) / 32768.0)
+    out = torchaudio.functional.resample(mono, SAMPLE_RATE, rate).numpy()
+    return np.stack([out, out])
+
+
+def write_stereo_wav(path: Path, stereo: np.ndarray, rate: int) -> None:
+    ints = np.clip(np.round(stereo * 32768.0), -32768, 32767).astype("<i2")
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(ints.T.tobytes())
+
+
+def write_encoded(path: Path, stereo: np.ndarray, rate: int, encoder: str, bit_rate: int) -> None:
+    """Encode planar float stereo to mp3 or m4a (AAC-LC in MP4), without any time-dependent tag."""
+    # `+bitexact` keeps the encoders and the muxers from writing the version of the library and
+    # the current time.
+    with av.open(
+        str(path),
+        "w",
+        format="mp4" if encoder == "aac" else None,
+        container_options={"fflags": "+bitexact"},
+    ) as container:
+        stream = container.add_stream(encoder, rate=rate, layout="stereo")
+        stream.bit_rate = bit_rate
+        stream.codec_context.flags |= av.codec.context.Flags.bitexact
+        stream.codec_context.format = "fltp"
+        frame = av.AudioFrame.from_ndarray(
+            np.ascontiguousarray(stereo, dtype=np.float32), format="fltp", layout="stereo"
+        )
+        frame.sample_rate = rate
+        frame.pts = 0
+        for packet in stream.encode(frame):
+            container.mux(packet)
+        for packet in stream.encode(None):
+            container.mux(packet)
+
+
+def write_audio_formats() -> None:
+    """The mp3, the m4a and the 22.05 kHz stereo wav, made from one 16 kHz mono wav."""
+    audio_dir = FIXTURES_DIR / "audio"
+    samples = read_wav(audio_dir / f"{AUDIO_FORMATS_SOURCE}.wav")
+    for fmt in AUDIO_FORMATS:
+        path = audio_dir / fmt["file"]
+        stereo = resample_stereo(samples, fmt["rate"])
+        if fmt["encoder"] is None:
+            write_stereo_wav(path, stereo, fmt["rate"])
+        else:
+            write_encoded(path, stereo, fmt["rate"], fmt["encoder"], fmt["bit_rate"])
+        print(f"  wrote {path.name}: {path.stat().st_size} bytes")
 
 
 def build_audio(entry: dict) -> np.ndarray:
@@ -777,8 +849,18 @@ def main() -> None:
         help="write only the data that needs no weights (split cases, join cases, table of "
         "letters); the model is not loaded and no other file is written",
     )
+    parser.add_argument(
+        "--audio-formats-only",
+        action="store_true",
+        help="write only the mp3, m4a and 22.05 kHz stereo wav made from en_clean_short.wav; the "
+        "model is not loaded and no other file is written",
+    )
     args = parser.parse_args()
 
+    if args.audio_formats_only:
+        write_audio_formats()
+        print(f"fixtures: {FIXTURES_DIR}")
+        return
     check_transformers_commit()
     if args.tokenizer_only:
         FIXTURES_DIR.mkdir(parents=True, exist_ok=True)
