@@ -9,6 +9,7 @@ pub mod tokenizer;
 pub mod torch_randn;
 
 pub use convert::{ConvertError, Precision, convert_to_gguf};
+pub use decoder::GenerationConfig;
 pub use decoder::{Decoder, DecoderConfig, DecoderError, DecoderState};
 pub use frontend::{FrontendError, MelConfig, MelFeatures, log_mel_spectrogram};
 pub use gguf::{GgufError, GgufModel};

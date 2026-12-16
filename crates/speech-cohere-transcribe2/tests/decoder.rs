@@ -6,8 +6,11 @@ use std::sync::OnceLock;
 
 use candle_core::{Device, Tensor};
 use safetensors::{Dtype, SafeTensors};
-use speech_cohere_transcribe2::gguf::KEY_CONFIG_JSON;
-use speech_cohere_transcribe2::{Decoder, DecoderConfig, DecoderError, GgufModel};
+use speech_cohere_transcribe2::gguf::{KEY_CONFIG_JSON, KEY_TOKENIZER_JSON};
+use speech_cohere_transcribe2::{
+    Decoder, DecoderConfig, DecoderError, GenerationConfig, GgufModel, Language, Tokenizer,
+    TranscriptMode, build_prompt,
+};
 
 const AUDIOS: [&str; 3] = ["ja_verbatim_short", "en_clean_short", "ja_verbatim_long"];
 const MODEL_SUBDIR: &str = "models/cohere-transcribe-2.0-nano/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8/gguf/model-f32.gguf";
@@ -318,6 +321,105 @@ fn rejects_missing_and_misshapen_tensors() {
     assert!(matches!(err, DecoderError::TensorShape { .. }), "{err}");
 }
 
+// ---- greedy generation with the small random decoder ----
+
+#[test]
+fn generation_stops_at_the_maximum_length() {
+    let decoder = small_decoder(1);
+    let encoder = Lcg(2).tensor(&[7, 16]);
+    let prompt: [u32; 3] = [1, 2, 3];
+    // 32 is outside the vocabulary, so no generated token can be the end token.
+    let out = decoder
+        .generate(&encoder, &prompt, prompt.len() + 3, 32)
+        .unwrap();
+    assert_eq!(out.len(), 3);
+    assert!(out.iter().all(|&t| t < 32));
+}
+
+#[test]
+fn generation_stops_after_the_end_token_and_keeps_it() {
+    let encoder = Lcg(2).tensor(&[7, 16]);
+    let prompt: [u32; 3] = [1, 2, 3];
+    let max_length = prompt.len() + 12;
+    for seed in 1..200u64 {
+        let decoder = small_decoder(seed);
+        let full = decoder.generate(&encoder, &prompt, max_length, 32).unwrap();
+        assert_eq!(full.len(), 12);
+        // An id whose first occurrence is at index k - 1 (k >= 2).
+        let Some(k) = (2..=12usize).find(|&k| !full[..k - 1].contains(&full[k - 1])) else {
+            continue;
+        };
+        let eos = full[k - 1];
+        let out = decoder
+            .generate(&encoder, &prompt, max_length, eos)
+            .unwrap();
+        assert_eq!(out.len(), k, "seed {seed}");
+        assert_eq!(out.last(), Some(&eos));
+        assert_eq!(out[..], full[..k]);
+        return;
+    }
+    panic!("no weight seed produced a new id after the first token");
+}
+
+#[test]
+fn generation_rejects_empty_and_too_long_prompts() {
+    let decoder = small_decoder(1);
+    let encoder = Lcg(2).tensor(&[7, 16]);
+    assert!(matches!(
+        decoder.generate(&encoder, &[], 10, 3),
+        Err(DecoderError::EmptyPrompt)
+    ));
+    assert!(matches!(
+        decoder.generate(&encoder, &[1, 2, 3], 3, 3),
+        Err(DecoderError::PromptTooLong {
+            prompt_len: 3,
+            max_length: 3
+        })
+    ));
+    assert!(matches!(
+        decoder.generate(&encoder, &[1, 2, 3], 2, 3),
+        Err(DecoderError::PromptTooLong { .. })
+    ));
+}
+
+#[test]
+fn reads_the_generation_config() {
+    let c = GenerationConfig::from_json(
+        r#"{"max_length": 512, "eos_token_id": 3, "decoder_start_token_id": 13764, "pad_token_id": 2}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        c,
+        GenerationConfig {
+            max_length: 512,
+            eos_token_id: 3,
+            decoder_start_token_id: 13764
+        }
+    );
+    for key in ["max_length", "eos_token_id", "decoder_start_token_id"] {
+        let mut v: serde_json::Value = serde_json::from_str(
+            r#"{"max_length": 512, "eos_token_id": 3, "decoder_start_token_id": 13764}"#,
+        )
+        .unwrap();
+        v.as_object_mut().unwrap().remove(key);
+        let err = GenerationConfig::from_json(&v.to_string()).unwrap_err();
+        assert!(
+            matches!(err, DecoderError::MissingGenerationKey(ref k) if k == key),
+            "{key}: {err}"
+        );
+    }
+    assert!(matches!(
+        GenerationConfig::from_json("nope"),
+        Err(DecoderError::GenerationJson(_))
+    ));
+    assert!(matches!(
+        GenerationConfig::from_json(
+            r#"{"max_length": "x", "eos_token_id": 3, "decoder_start_token_id": 1}"#
+        ),
+        Err(DecoderError::InvalidGenerationKey { .. })
+    ));
+}
+
 // ---- official reference (needs the GGUF and the large reference data) ----
 
 fn home_dir() -> Option<PathBuf> {
@@ -446,6 +548,93 @@ fn logits_match_the_official_decoder() {
             assert!(
                 mean <= MEAN_TOLERANCE,
                 "{audio} chunk {c}: mean diff {mean}"
+            );
+            compared += 1;
+        }
+    }
+    assert_eq!(compared, 4);
+}
+
+#[test]
+fn greedy_generation_matches_the_official_tokens_and_text() {
+    let Some(model) = gguf() else {
+        eprintln!("skipped: the GGUF is not available");
+        return;
+    };
+    let Some(data_dir) = common::large_data_dir() else {
+        eprintln!("skipped: the large reference data is not available");
+        return;
+    };
+    let generation = GenerationConfig::from_gguf(model).unwrap();
+    assert_eq!(generation.max_length, 512);
+    assert_eq!(generation.eos_token_id, 3);
+    assert_eq!(generation.decoder_start_token_id, 13764);
+    let tokenizer = Tokenizer::from_json(model.string(KEY_TOKENIZER_JSON).unwrap()).unwrap();
+    let decoder = Decoder::from_gguf(model).unwrap();
+    let fixtures = common::fixtures_dir();
+    let ids = |v: &serde_json::Value| -> Vec<u32> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap() as u32)
+            .collect()
+    };
+    let mut compared = 0;
+    for audio in AUDIOS {
+        let meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixtures.join(format!("{audio}.json"))).unwrap())
+                .unwrap();
+        let language = Language::from_code(meta["language"].as_str().unwrap()).unwrap();
+        let mode: TranscriptMode = meta["mode"].as_str().unwrap().parse().unwrap();
+        let path = data_dir.join(format!("{audio}.safetensors"));
+        for (c, chunk) in meta["chunks"].as_array().unwrap().iter().enumerate() {
+            let prompt = build_prompt(
+                &tokenizer,
+                generation.decoder_start_token_id,
+                Some(language),
+                mode,
+            )
+            .unwrap();
+            assert_eq!(
+                prompt.to_vec(),
+                ids(&chunk["prompt_ids"]),
+                "{audio} chunk {c}: prompt"
+            );
+
+            let mask = read_int_tensor(&path, &format!("chunk{c}.encoder.attention_mask"));
+            let valid = mask.iter().filter(|&&m| m == 1).count();
+            let (bridge, shape) =
+                common::read_f32_tensor(&path, &format!("chunk{c}.encoder_bridge"));
+            let encoder = Tensor::from_vec(bridge, (shape[0], shape[1]), &Device::Cpu)
+                .unwrap()
+                .narrow(0, 0, valid)
+                .unwrap();
+
+            let generated = decoder
+                .generate(
+                    &encoder,
+                    &prompt,
+                    generation.max_length,
+                    generation.eos_token_id,
+                )
+                .unwrap();
+            let expected = ids(&chunk["generated_ids"]);
+            assert_eq!(generated, expected, "{audio} chunk {c}: generated ids");
+
+            let all: Vec<u32> = prompt
+                .iter()
+                .copied()
+                .chain(generated.iter().copied())
+                .collect();
+            let text = tokenizer.decode(&all).unwrap().trim().to_string();
+            assert_eq!(
+                text,
+                chunk["text"].as_str().unwrap(),
+                "{audio} chunk {c}: text"
+            );
+            println!(
+                "{audio} chunk {c}: {} tokens generated, ids and text match: {text}",
+                generated.len()
             );
             compared += 1;
         }

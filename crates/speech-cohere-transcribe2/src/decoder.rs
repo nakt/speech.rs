@@ -6,7 +6,7 @@
 
 use candle_core::{D, DType, Device, Tensor};
 
-use crate::gguf::{GgufError, GgufModel, KEY_CONFIG_JSON};
+use crate::gguf::{GgufError, GgufModel, KEY_CONFIG_JSON, KEY_GENERATION_CONFIG_JSON};
 
 const PREFIX: &str = "transf_decoder._decoder.";
 
@@ -39,6 +39,69 @@ pub enum DecoderError {
     TokenOutOfRange { id: u32, vocab_size: usize },
     #[error("no token ids were given")]
     EmptyTokens,
+    #[error("generation config is not valid JSON: {0}")]
+    GenerationJson(serde_json::Error),
+    #[error("generation config key `{0}` is missing")]
+    MissingGenerationKey(String),
+    #[error("generation config key `{key}` has an unusable value: {message}")]
+    InvalidGenerationKey { key: String, message: String },
+    #[error("the prompt is empty")]
+    EmptyPrompt,
+    #[error(
+        "the prompt has {prompt_len} tokens, which is not below the maximum length {max_length}"
+    )]
+    PromptTooLong {
+        prompt_len: usize,
+        max_length: usize,
+    },
+}
+
+/// Settings of greedy decoding (`generation_config.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenerationConfig {
+    /// Maximum length of the decoder sequence, including the prompt.
+    pub max_length: usize,
+    /// Token id that ends the generation.
+    pub eos_token_id: u32,
+    /// First token of the prompt.
+    pub decoder_start_token_id: u32,
+}
+
+impl GenerationConfig {
+    /// Reads the generation settings from the text of `generation_config.json`.
+    pub fn from_json(json: &str) -> Result<Self, DecoderError> {
+        let root: serde_json::Value =
+            serde_json::from_str(json).map_err(DecoderError::GenerationJson)?;
+        let get = |key: &str| -> Result<u64, DecoderError> {
+            let value = root
+                .get(key)
+                .ok_or_else(|| DecoderError::MissingGenerationKey(key.to_string()))?;
+            value
+                .as_u64()
+                .ok_or_else(|| DecoderError::InvalidGenerationKey {
+                    key: key.to_string(),
+                    message: format!("expected a non-negative integer, found {value}"),
+                })
+        };
+        let id = |key: &str| -> Result<u32, DecoderError> {
+            let n = get(key)?;
+            u32::try_from(n).map_err(|_| DecoderError::InvalidGenerationKey {
+                key: key.to_string(),
+                message: format!("{n} does not fit in a token id"),
+            })
+        };
+        let max_length = get("max_length")?;
+        Ok(Self {
+            max_length: max_length as usize,
+            eos_token_id: id("eos_token_id")?,
+            decoder_start_token_id: id("decoder_start_token_id")?,
+        })
+    }
+
+    /// Reads the generation settings stored in a converted GGUF file.
+    pub fn from_gguf(model: &GgufModel) -> Result<Self, DecoderError> {
+        Self::from_json(model.string(KEY_GENERATION_CONFIG_JSON)?)
+    }
 }
 
 /// Hyperparameters of the decoder (`decoder_config` of the model's `config.json`).
@@ -286,6 +349,42 @@ impl Decoder {
         })
     }
 
+    /// Generates tokens greedily from `prompt` and the valid encoder frames, shape
+    /// (frames, hidden size).
+    ///
+    /// `max_length` counts the prompt too. Generation stops after `eos_token_id` is produced
+    /// (it is kept in the result) or when prompt and generated tokens reach `max_length`.
+    /// Among equal logits the smallest token id is chosen.
+    pub fn generate(
+        &self,
+        encoder_output: &Tensor,
+        prompt: &[u32],
+        max_length: usize,
+        eos_token_id: u32,
+    ) -> Result<Vec<u32>, DecoderError> {
+        if prompt.is_empty() {
+            return Err(DecoderError::EmptyPrompt);
+        }
+        if prompt.len() >= max_length {
+            return Err(DecoderError::PromptTooLong {
+                prompt_len: prompt.len(),
+                max_length,
+            });
+        }
+        let mut state = self.start(encoder_output)?;
+        let mut generated = Vec::new();
+        let mut logits = self.forward(&mut state, prompt)?;
+        loop {
+            let last = logits.dim(0)? - 1;
+            let next = argmax_first(&logits.get(last)?.to_vec1::<f32>()?);
+            generated.push(next);
+            if next == eos_token_id || prompt.len() + generated.len() >= max_length {
+                return Ok(generated);
+            }
+            logits = self.forward(&mut state, &[next])?;
+        }
+    }
+
     /// The hyperparameters of this decoder.
     pub fn config(&self) -> &DecoderConfig {
         &self.config
@@ -404,6 +503,17 @@ impl Decoder {
         let x = rms_norm(&x, &self.final_norm, c.rms_norm_eps)?;
         Ok(linear(&x, &self.embedding)?)
     }
+}
+
+/// Index of the largest value; the smallest index among equal values.
+fn argmax_first(values: &[f32]) -> u32 {
+    let mut best = 0;
+    for (i, v) in values.iter().enumerate() {
+        if *v > values[best] {
+            best = i;
+        }
+    }
+    best as u32
 }
 
 /// `x @ weight^T` for a weight of shape (out, in).
