@@ -3,15 +3,19 @@
 //! (a) The token ids of every chunk of the six reference audios must equal the official ids.
 //! This is judged on macOS aarch64 only, where the criterion was measured. On other platforms
 //! the mismatches (chunk, step, official top-two gap, Rust and official tokens) are printed but
-//! not judged; their criteria are decided in the second half of M5. There, (b) below is still
-//! judged on every platform, and the weight-free test `small_model_q8_is_close_to_f32`
-//! (`tests/decoder.rs`) bounds the relative error between f32 and q8 by 10%.
+//! not judged; their criteria are decided in the second half of M5.
 //! (b) The character error rate of the q8 transcripts of the 56 FLEURS outputs (28 clips, two
 //! modes) against the official texts must be at most 0.25%. The same 56 outputs are also
 //! transcribed from the f32 GGUF and reported (not judged).
 //!
 //! Both tests need the q8 GGUF, the large reference data or the downloaded model; without them
 //! they print the reason and pass (they fail with `SPEECH_RS_REQUIRE_DATA=1`).
+//!
+//! (b) has no platform condition, but like (a) it runs only where someone provides the data:
+//! no automated job runs this file with the weights yet (adding q8 to the model-check workflow
+//! is part of the second half of M5). Until then, the only automated q8 check on other
+//! platforms is the weight-free CI test `small_model_q8_is_close_to_f32` (`tests/decoder.rs`),
+//! which bounds the relative error between f32 and q8 by 10%.
 
 mod common;
 
@@ -175,7 +179,7 @@ fn q8_token_ids_match_the_official_ids_on_all_reference_chunks() {
     assert_eq!(compared, 10);
     // The exact-match criterion was measured on macOS aarch64 only (agreement A6); the criteria
     // of other platforms are decided in the second half of M5, so there the mismatches above
-    // are only printed. (b) stays judged on every platform.
+    // are only printed.
     if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     } else if !failures.is_empty() {
