@@ -39,9 +39,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          NOTES: |
+            ## License notice
+
+            `speech.exe` includes `symphonia`, which is licensed under MPL-2.0.
+            The source code of `symphonia` is available on crates.io: https://crates.io/crates/symphonia
         run: |
           cp target/release/speech.exe "speech-${TAG}-windows-x86_64.exe"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "$TAG" --generate-notes
+            gh release create "$TAG" --title "$TAG" --notes "$NOTES" --generate-notes
           fi
           gh release upload "$TAG" "speech-${TAG}-windows-x86_64.exe" --clobber

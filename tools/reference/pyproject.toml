@@ -8,6 +8,7 @@ dependencies = [
     "torch",
     "numpy",
     "safetensors",
+    "av",
 ]
 
 [dependency-groups]

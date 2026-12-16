@@ -4,7 +4,7 @@ A pure-Rust, CPU-only inference implementation of [Cohere Transcribe 2](https://
 
 > [!NOTE]
 > This is a hobby project, still in early development.
-> Transcription does not work yet: for now, `speech` can only convert the official model weights to a GGUF file.
+> `speech` converts the official model weights to a GGUF file and transcribes wav, mp3 and m4a files with it.
 
 ## Motivation
 
@@ -22,6 +22,7 @@ Inspired by [speech.cpp](https://github.com/nyosegawa/speech.cpp), which runs sp
 - Rust 1.100.1 (pinned in `rust-toolchain.toml`), edition 2024
 - [candle](https://github.com/huggingface/candle) (`candle-core`) for tensors and GGUF files
 - [clap](https://github.com/clap-rs/clap) for the command line
+- [symphonia](https://github.com/pdeljanov/Symphonia) and [rubato](https://github.com/HEnquist/rubato) for decoding and resampling the input of the command line
 - Python with [uv](https://docs.astral.sh/uv/), only for generating reference data from the official implementation
 
 ## Directory Structure
@@ -30,7 +31,7 @@ Inspired by [speech.cpp](https://github.com/nyosegawa/speech.cpp), which runs sp
 | --- | --- |
 | `crates/speech-core` | Model-independent parts: reading of 16 kHz mono 16-bit wav files, splitting of long audio at the same samples as the official processor, and joining of per-chunk texts |
 | `crates/speech-cohere-transcribe2` | Cohere Transcribe 2: conversion to GGUF, reading of GGUF files, mel feature computation, the encoder (subsampling, 24 conformer blocks, final norm and encoder bridge), the decoder with greedy generation, and decoding of tokens to text |
-| `crates/speech-cli` | The `speech` command |
+| `crates/speech-cli` | The `speech` command: `convert`, and `transcribe` with the conversion of wav, mp3 and m4a input to 16 kHz mono |
 | `docs/models/` | Specifications of the supported models |
 | `tools/reference/` | Script that dumps reference data from the official implementation |
 | `fixtures/` | Small reference data and test audio used by the tests |
@@ -70,6 +71,59 @@ The output for Nano is about 1.8 GB.
 `--precision` selects the weight type; only `f32` is available for now.
 The layout of the file is described in [docs/models/cohere-transcribe2.md](docs/models/cohere-transcribe2.md).
 
+### Transcribe audio
+
+```bash
+speech transcribe -m models/cohere-transcribe-2.0-nano-f32.gguf audio.wav
+```
+
+`--model` (`-m`) is required.
+The model is loaded once, and the input files are transcribed in the order given.
+Wildcards are not expanded by `speech`, so a Unix shell expands them but the Windows `cmd.exe` does not.
+In PowerShell, pass the files from `Get-ChildItem`:
+
+```powershell
+speech transcribe -m model-f32.gguf (Get-ChildItem *.wav)
+```
+
+- `--language <code>`: language of the audio, one of `ar`, `de`, `el`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`. When omitted, the model detects the language.
+- `--mode verbatim|clean`: `verbatim` (default) keeps fillers and repetitions, `clean` removes them.
+- `--format text|json`: `text` (default) prints the transcript of each file.
+  With two or more files, a `==> <path> <==` line is printed before each transcript.
+  `json` prints one JSON object per line: `path` and `text` for a file that succeeded, `path` and `error` for a file that failed.
+
+Accepted inputs are wav, mp3 and m4a (AAC and ALAC) files.
+A 16 kHz mono 16-bit wav file is passed to the model as it is.
+Any other input is decoded, averaged to mono and resampled to 16 kHz first.
+Long audio is split into chunks automatically, as the official processor does.
+If a file fails, the error is printed to stderr, the remaining files are still processed, and the exit code is 1.
+
+### Use as a library
+
+`speech-cohere-transcribe2` provides `Transcriber`, which is loaded once from a GGUF file and can transcribe any number of audios (it is `Send` and `Sync`).
+It takes a 16 kHz mono 16-bit wav file, or 16 kHz mono samples in the range -1.0 to 1.0.
+
+```rust
+use speech_cohere_transcribe2::{Language, TranscribeOptions, Transcriber, TranscriptMode};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let transcriber = Transcriber::load("models/cohere-transcribe-2.0-nano-f32.gguf")?;
+    let options = TranscribeOptions {
+        language: Some(Language::En),
+        mode: TranscriptMode::Verbatim,
+    };
+    let result = transcriber.transcribe_wav("audio.wav", &options)?;
+    println!("{}", result.text);
+    for chunk in &result.chunks {
+        println!("{:?}: {}", chunk.samples(), chunk.text);
+    }
+    Ok(())
+}
+```
+
+`transcribe_samples(&[f32], &options)` takes samples already in memory.
+Decoding mp3 and m4a and resampling are done in `speech-cli`, not in the library.
+
 ## Development
 
 Run the same checks as CI:
@@ -86,11 +140,24 @@ A few tests compare against large reference data (created by following [tools/re
 The tests of the encoder, the GGUF reading and the model configuration also need the converted GGUF file: create it with `speech convert` and put it at `${SPEECH_RS_DATA_DIR:-~/.cache/speech-rs}/models/cohere-transcribe-2.0-nano/<revision>/gguf/model-f32.gguf`.
 Without the file these tests pass without comparing anything.
 With `SPEECH_RS_REQUIRE_DATA=1` they fail instead when the data is missing, which tells a wrong data location apart from a skipped test.
-CI does not run these comparisons.
+CI does not run these comparisons on every push.
 
 ```bash
 SPEECH_RS_REQUIRE_DATA=1 cargo test -p speech-cohere-transcribe2 --test encoder -- --nocapture --test-threads=1
 ```
+
+The `model-check` workflow (`.github/workflows/model-check.yml`) runs the checks that need the real Nano weights on Windows and macOS.
+It downloads the weights at a pinned revision (about 0.9 GB), verifies their SHA-256, converts them to a GGUF, checks that the final texts of the six reference recordings equal the official ones, and runs `speech transcribe` on an mp3 and a wav file.
+It starts in three ways:
+
+- adding the `model-check` label to a pull request,
+- a manual run (`workflow_dispatch`, which works only for the workflow on the default branch), and
+- pushing a `v*` tag.
+
+The downloaded files are cached with `actions/cache` under the key `model-files-<revision>`.
+A run hits a cache saved on its own ref and a cache saved on the default branch.
+A cache saved by a pull request is hit only by a re-run of the same pull request.
+The cache is saved only when the job succeeds.
 
 To regenerate the reference data from the official implementation, see [tools/reference/README.md](tools/reference/README.md).
 
@@ -102,5 +169,8 @@ Licensed under either of
 - MIT license ([LICENSE-MIT](LICENSE-MIT))
 
 at your option.
+
+The `speech` executable (including the `speech.exe` attached to GitHub Releases) contains [symphonia](https://github.com/pdeljanov/Symphonia), which is licensed under MPL-2.0.
+Its source code is available on [crates.io](https://crates.io/crates/symphonia).
 
 The Cohere Transcribe 2 model weights are distributed separately by Cohere under the Apache License 2.0 and are not included in this repository.

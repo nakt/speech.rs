@@ -1,7 +1,9 @@
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use speech_cli::transcribe::{self, TranscribeArgs};
 use speech_cohere_transcribe2::{Precision, convert_to_gguf};
 
 /// Pure-Rust speech recognition.
@@ -25,6 +27,9 @@ enum Command {
         #[arg(long, value_enum, default_value_t = PrecisionArg::F32)]
         precision: PrecisionArg,
     },
+    /// Transcribe audio files with a GGUF model.
+    #[command(long_about = transcribe::LONG_ABOUT)]
+    Transcribe(TranscribeArgs),
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -42,7 +47,7 @@ impl From<PrecisionArg> for Precision {
     }
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
         Command::Convert {
@@ -54,6 +59,7 @@ fn main() -> Result<()> {
                 .with_context(|| format!("failed to convert {}", model_dir.display()))?;
             println!("wrote {count} tensors to {}", output.display());
         }
+        Command::Transcribe(args) => return transcribe::run(&args),
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
