@@ -29,7 +29,7 @@ Inspired by [speech.cpp](https://github.com/nyosegawa/speech.cpp), which runs sp
 | Path | Contents |
 | --- | --- |
 | `crates/speech-core` | Model-independent parts: reading of 16 kHz mono 16-bit wav files, splitting of long audio at the same samples as the official processor, and joining of per-chunk texts |
-| `crates/speech-cohere-transcribe2` | Cohere Transcribe 2: conversion to GGUF, reading of GGUF files, mel feature computation, the decoder with greedy generation, and decoding of tokens to text |
+| `crates/speech-cohere-transcribe2` | Cohere Transcribe 2: conversion to GGUF, reading of GGUF files, mel feature computation, the encoder (subsampling, 24 conformer blocks, final norm and encoder bridge), the decoder with greedy generation, and decoding of tokens to text |
 | `crates/speech-cli` | The `speech` command |
 | `docs/models/` | Specifications of the supported models |
 | `tools/reference/` | Script that dumps reference data from the official implementation |
@@ -83,6 +83,14 @@ cargo test --workspace
 The tests do not need the model weights.
 Most use only the small data in `fixtures/`.
 A few tests compare against large reference data (created by following [tools/reference/README.md](tools/reference/README.md)) and only do the comparison when that data exists; without it they pass and print the reason.
+The tests of the encoder, the GGUF reading and the model configuration also need the converted GGUF file: create it with `speech convert` and put it at `${SPEECH_RS_DATA_DIR:-~/.cache/speech-rs}/models/cohere-transcribe-2.0-nano/<revision>/gguf/model-f32.gguf`.
+Without the file these tests pass without comparing anything.
+With `SPEECH_RS_REQUIRE_DATA=1` they fail instead when the data is missing, which tells a wrong data location apart from a skipped test.
+CI does not run these comparisons.
+
+```bash
+SPEECH_RS_REQUIRE_DATA=1 cargo test -p speech-cohere-transcribe2 --test encoder -- --nocapture --test-threads=1
+```
 
 To regenerate the reference data from the official implementation, see [tools/reference/README.md](tools/reference/README.md).
 

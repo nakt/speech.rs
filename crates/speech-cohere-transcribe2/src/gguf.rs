@@ -44,6 +44,8 @@ pub enum GgufError {
     WrongType { key: String, expected: &'static str },
     #[error("unsupported format version {found} (this build reads version {FORMAT_VERSION})")]
     UnsupportedVersion { found: u32 },
+    #[error("unsupported model type `{found}` (this build reads `{MODEL_TYPE}`)")]
+    UnsupportedModelType { found: String },
     #[error("tensor `{0}` is not in the file")]
     MissingTensor(String),
 }
@@ -56,6 +58,8 @@ pub struct GgufModel {
 
 impl GgufModel {
     /// Reads every tensor (dequantized to f32) and the metadata, on the CPU.
+    ///
+    /// The model type and format version are checked before any tensor is read.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, GgufError> {
         let path = path.as_ref();
         let io = |source| GgufError::Io {
@@ -64,6 +68,33 @@ impl GgufModel {
         };
         let mut reader = BufReader::new(File::open(path).map_err(io)?);
         let content = Content::read(&mut reader)?;
+        // Check the kind and version before reading any tensor data.
+        match content.metadata.get(KEY_MODEL_TYPE) {
+            None => return Err(GgufError::MissingKey(KEY_MODEL_TYPE.to_string())),
+            Some(Value::String(found)) if found == MODEL_TYPE => {}
+            Some(Value::String(found)) => {
+                return Err(GgufError::UnsupportedModelType {
+                    found: found.clone(),
+                });
+            }
+            Some(_) => {
+                return Err(GgufError::WrongType {
+                    key: KEY_MODEL_TYPE.to_string(),
+                    expected: "string",
+                });
+            }
+        }
+        match content.metadata.get(KEY_FORMAT_VERSION) {
+            None => return Err(GgufError::MissingKey(KEY_FORMAT_VERSION.to_string())),
+            Some(Value::U32(v)) if *v == FORMAT_VERSION => {}
+            Some(Value::U32(v)) => return Err(GgufError::UnsupportedVersion { found: *v }),
+            Some(_) => {
+                return Err(GgufError::WrongType {
+                    key: KEY_FORMAT_VERSION.to_string(),
+                    expected: "u32",
+                });
+            }
+        }
         let device = Device::Cpu;
         let mut tensors = HashMap::new();
         for name in content.tensor_infos.keys() {
@@ -74,10 +105,6 @@ impl GgufModel {
             metadata: content.metadata,
             tensors,
         };
-        let version = model.u32(KEY_FORMAT_VERSION)?;
-        if version != FORMAT_VERSION {
-            return Err(GgufError::UnsupportedVersion { found: version });
-        }
         Ok(model)
     }
 
