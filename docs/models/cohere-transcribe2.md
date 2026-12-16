@@ -613,6 +613,26 @@ They are outside the scope of the first release and their tensors are listed abo
   The Rust implementation re-implements the PyTorch procedure described in [Dither](#dither) (mt19937 plus Box-Muller) and does not aim for bit-exact noise.
   The mel features are accepted when, per chunk, the maximum element-wise absolute difference from the official features is at most 1e-3 and the mean over the valid frames is at most 1e-5.
   Measured on macOS with the re-implemented noise: the maximum difference is 7.4e-5 to 2.2e-4 and the mean is 3.4e-7 to 1.4e-6 over the four reference chunks (about the same with the official noise).
+- The Rust encoder computes one chunk at a time over the `T` valid mel frames only (the extra last row of the mel features is not used) and handles no attention or convolution masks.
+  The number of encoder frames is `ceil(T / 8)`, from applying `n -> (n - 1) / 2 + 1` three times.
+  With the official encoder, running `T` rows and running `T + 1` rows with the last row masked give the same values on the valid frames for `T = 994` to `1002`: exactly the same when `T mod 8` is not 0, and a maximum difference of 3.7e-5 (encoder bridge) when it is 0.
+  All four reference chunks have `T mod 8 = 2`, so the extra-frame path and the masks are not covered by the comparison with the reference data.
+- The encoder is accepted when, per chunk and per compared tensor, over the valid frames only, the relative error `||got - ref||_F / ||ref||_F` is at most 1.12e-4 and the maximum absolute difference divided by the maximum absolute value of the reference is at most 1e-3.
+  The compared tensors are the subsampler output, the output of each of the 24 blocks, the output of the final norm and the output of the encoder bridge.
+  Basis: running the official encoder in float64 gives a largest relative error of 3.72e-5 (block 23, chunk 1 of `ja_verbatim_long`), and 1.12e-4 is three times that; the largest ratio of the maximum difference to the maximum reference value is 1.05e-4 (encoder bridge), so 1e-3 is kept.
+- Measured on macOS, the worst values over the four reference chunks, as `relative error / maximum difference ratio`:
+
+  | Tensor | Official mel | Rust mel |
+  | --- | --- | --- |
+  | Subsampler | 1.2e-6 / 2.3e-6 | 3.1e-6 / 2.5e-6 |
+  | Blocks (worst over 24) | 2.7e-5 / 6.4e-5 | 3.8e-5 / 7.8e-5 |
+  | Final norm | 2.0e-5 / 6.0e-5 | 2.4e-5 / 1.1e-4 |
+  | Encoder bridge | 2.1e-5 / 5.7e-5 | 2.4e-5 / 1.1e-4 |
+
+  "Official mel" feeds the mel features stored in the reference data to the encoder, so it shows the error of the encoder alone.
+  "Rust mel" computes the mel features from the wav file with the Rust front end, so it also includes the difference of the mel features.
+  Both are well inside the accepted range.
+- The numerical check of the encoder on Windows is done in the M4 check of the Windows .exe.
 
 ## GGUF file format
 
@@ -631,6 +651,16 @@ The converter reads `model.safetensors`, `config.json`, `processor_config.json`,
 - Any other tensor whose dtype is not floating point stops the conversion with an error that names the tensor and its dtype.
 - A floating-point rank-0 (scalar) tensor is written with shape `[1]`, because GGUF cannot hold rank-0 tensors.
   Nano has no such tensor.
+
+### Conversion and reading
+
+- The converter reads only the header of `model.safetensors` first, then reads the tensors from the file one at a time and writes them to the GGUF one at a time, so it does not hold all tensors in memory.
+  The GGUF is written by this project's own writer, which produces the same bytes as candle's `gguf_file::write`.
+  The target is a maximum resident set size of 500 MB or less for Nano.
+- The output is written to a temporary file in the directory of the output file (the name is the output name plus `.tmp` and the process ID), flushed with `sync_all`, and then renamed to the output name.
+  When the conversion fails, the temporary file is removed and nothing is left at the output path; an existing file at the output path is not changed.
+- A tensor with five or more dimensions stops the conversion with an error that names the tensor and its rank, because candle reads at most four dimensions and the file could not be read back.
+- Reading checks `speech.model_type` and `speech.format_version` before it reads any tensor, so a file of another kind fails without reading about 1.8 GB.
 
 ### Metadata keys
 
