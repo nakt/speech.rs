@@ -34,6 +34,11 @@ TRANSFORMERS_COMMIT = "c354f11433419623ffe961c10ff62c0293430883"
 
 SAMPLE_RATE = 16000
 
+# Lengths of the `torch.randn` outputs stored in `frontend_reference.safetensors`.
+# 16 has no tail redraw, 17 and 31 have a partial block, 1000 and 16001 have several blocks and a
+# partial block. Lengths below 16 use another procedure in PyTorch and are not covered.
+RANDN_LENGTHS = [16, 17, 31, 1000, 16001]
+
 # The list of audios.
 # `sources` are the files in `tests/audio/` of the model repository, concatenated in this order.
 # `language` is a language code and `mode` is `verbatim` or `clean`.
@@ -187,6 +192,18 @@ def tensors_close_stats(a: torch.Tensor, b: torch.Tensor) -> dict:
     }
 
 
+def dump_frontend_reference(extractor) -> None:
+    """Write the small data for the Rust mel front end: `torch.randn` outputs, filters and window."""
+    tensors: dict[str, torch.Tensor] = {}
+    for length in RANDN_LENGTHS:
+        gen = torch.Generator()
+        gen.manual_seed(length)
+        tensors[f"randn.{length}"] = torch.randn(length, dtype=torch.float32, generator=gen)
+    tensors["mel_filters"] = extractor.mel_filters.to(torch.float32).contiguous().clone()
+    tensors["window"] = torch.hann_window(400, periodic=False, dtype=torch.float32).contiguous()
+    save_file(tensors, str(FIXTURES_DIR / "frontend_reference.safetensors"))
+
+
 def sort_json(obj) -> str:
     return json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
 
@@ -211,6 +228,7 @@ def main() -> None:
         mdir, dtype=torch.float32, device_map="cpu"
     ).eval()
     extractor = processor.feature_extractor
+    dump_frontend_reference(extractor)
     tokenizer = processor.tokenizer
     pad_id = tokenizer.pad_token_id
 
