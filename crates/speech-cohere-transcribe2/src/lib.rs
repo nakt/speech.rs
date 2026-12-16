@@ -7,11 +7,14 @@ pub mod encoder;
 pub mod frontend;
 pub mod gguf;
 pub mod prompt;
+pub mod testing;
 pub mod tokenizer;
 pub mod torch_randn;
+pub mod transcriber;
 
 pub use config::{
     ConfigError, EncoderConfig, configs_from_gguf, encoder_config_from_json, mel_config_from_json,
+    split_config_from_json,
 };
 pub use convert::{ConvertError, Precision, convert_to_gguf};
 pub use decoder::GenerationConfig;
@@ -22,3 +25,6 @@ pub use gguf::{GgufError, GgufModel};
 pub use prompt::{Language, PromptError, TranscriptMode, build_prompt};
 pub use tokenizer::{Tokenizer, TokenizerError};
 pub use torch_randn::{RandnError, torch_randn};
+pub use transcriber::{
+    ChunkTranscription, TranscribeError, TranscribeOptions, Transcriber, Transcription,
+};

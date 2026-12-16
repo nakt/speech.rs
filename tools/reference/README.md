@@ -29,6 +29,16 @@ uv run --project tools/reference --python 3.12 python tools/reference/dump_refer
 This loads only the tokenizer and the processor settings (not the model weights), and writes only `split_cases.json`, `audio/split_cases.wav` and `join_cases.json` in `fixtures/cohere-transcribe2/` and `crates/speech-core/src/unicode_letters.rs`.
 The audios, the mel features, `dither_check.json` and the large reference data are not written.
 
+To write only the audios in other formats, add `--audio-formats-only`:
+
+```bash
+uv run --project tools/reference python tools/reference/dump_reference.py --audio-formats-only
+```
+
+This makes `en_clean_short.mp3`, `en_clean_short.m4a` and `en_clean_short_22k_stereo.wav` in `fixtures/cohere-transcribe2/audio/` from `audio/en_clean_short.wav`, to check the audio conversion of the CLI.
+The model weights are not loaded, and no other file in `fixtures/` and no large reference data is written.
+The encoding uses PyAV (`av`), which bundles ffmpeg.
+
 To write only the tokenizer data (`fixtures/cohere-transcribe2/tokenizer.json` and `tokenizer_reference.json`), run:
 
 ```bash

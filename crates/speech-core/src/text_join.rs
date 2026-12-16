@@ -28,6 +28,13 @@ fn is_py_whitespace(c: char) -> bool {
     c.is_whitespace() || ('\u{1C}'..='\u{1F}').contains(&c)
 }
 
+/// Strips white space from both ends of the text as Python's `str.strip()` does.
+///
+/// Rust's `str::trim` keeps U+001C to U+001F, which Python removes.
+pub fn strip_py_whitespace(text: &str) -> &str {
+    text.trim_matches(is_py_whitespace)
+}
+
 /// Whether the Unicode general category of the character starts with `L` (Unicode 15.0).
 fn is_letter(c: char) -> bool {
     let cp = c as u32;
@@ -71,7 +78,7 @@ fn is_mostly_cjk(text: &str) -> bool {
 pub fn join_chunk_texts<S: AsRef<str>>(texts: &[S], language: Option<&str>) -> String {
     let stripped: Vec<&str> = texts
         .iter()
-        .map(|t| t.as_ref().trim_matches(is_py_whitespace))
+        .map(|t| strip_py_whitespace(t.as_ref()))
         .filter(|t| !t.is_empty())
         .collect();
     let no_space = match language {
@@ -111,6 +118,12 @@ mod tests {
             join_chunk_texts(&["\u{1C}a\u{3000}", "\u{A0}b\u{1F}"], Some("en")),
             "a b"
         );
+    }
+
+    #[test]
+    fn strip_py_whitespace_removes_both_ends_only() {
+        assert_eq!(strip_py_whitespace("\u{1C} a b\u{1F}\u{3000}"), "a b");
+        assert_eq!(strip_py_whitespace(" \u{1D}\n"), "");
     }
 
     #[test]

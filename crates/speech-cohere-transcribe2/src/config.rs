@@ -8,6 +8,7 @@
 //! Agreement with the official implementation is only verified for the Nano settings.
 
 use serde_json::Value;
+use speech_core::SplitConfig;
 use thiserror::Error;
 
 use crate::frontend::MelConfig;
@@ -250,6 +251,52 @@ pub fn mel_config_from_json(processor_config_json: &str) -> Result<MelConfig, Co
         n_mels: read("feature_size")?,
         preemphasis: float("preemphasis")? as f32,
         dither: float("dither")? as f32,
+    })
+}
+
+fn expect_f64(
+    value: &Value,
+    path: &str,
+    expected: f64,
+    expected_text: &'static str,
+) -> Result<f64, ConfigError> {
+    let found = get_f64(value, path)?;
+    if found == expected {
+        Ok(found)
+    } else {
+        Err(ConfigError::Unsupported {
+            key: path.to_string(),
+            value: found.to_string(),
+            expected: expected_text,
+        })
+    }
+}
+
+/// Builds the settings for splitting long audio from the text of `processor_config.json`.
+///
+/// Only the Nano values are accepted (a sampling rate of 16000, chunks of at most 35 seconds,
+/// and a search range of 5 seconds at the end of a chunk), because agreement with the official
+/// implementation is not verified for other values. The energy window is the default of
+/// [`SplitConfig`].
+pub fn split_config_from_json(processor_config_json: &str) -> Result<SplitConfig, ConfigError> {
+    let root: Value =
+        serde_json::from_str(processor_config_json).map_err(|source| ConfigError::Json {
+            what: "processor_config.json",
+            source,
+        })?;
+    let section = lookup(&root, "feature_extractor")?;
+    let in_section = |e| prefix(e, "feature_extractor");
+    let sampling_rate =
+        expect_usize(section, "sampling_rate", 16_000, "16000").map_err(in_section)?;
+    let max_audio_clip_s =
+        expect_f64(section, "max_audio_clip_s", 35.0, "35").map_err(in_section)?;
+    let overlap_chunk_second =
+        expect_f64(section, "overlap_chunk_second", 5.0, "5").map_err(in_section)?;
+    Ok(SplitConfig {
+        sampling_rate: sampling_rate as u32,
+        max_audio_clip_s,
+        overlap_chunk_second,
+        ..SplitConfig::default()
     })
 }
 

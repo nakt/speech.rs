@@ -19,6 +19,8 @@ anyhow = "1"
 tempfile = "3"
 hound = "3.5.1"
 realfft = "3.5.1"
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "aac", "alac", "isomp4", "wav", "pcm"] }
+rubato = "5.1.1"
 
 # Optimize the dependencies (candle matrix products and convolutions) in the dev profile,
 # while the crates of this workspace stay unoptimized and easy to debug.

@@ -15,7 +15,8 @@ Do not edit the files by hand; change the script and run it again.
 
 ## Audio
 
-All files are 16 kHz, mono, 16 bit wav files in `audio/`.
+All files in the table below are 16 kHz, mono, 16 bit wav files in `audio/`.
+The three files in "Audio in other formats" are the exception.
 
 | File | Language | Mode | Source clips (`tests/audio/` of the model repository) | Chunks |
 | --- | --- | --- | --- | --- |
@@ -42,6 +43,22 @@ For these three audios, `text` and `batch_path_text` are equal.
 The clips are FLEURS test utterances that the model repository ships under `tests/audio/`.
 The model repository is licensed under Apache-2.0, and FLEURS is distributed under CC BY 4.0 (Google, "FLEURS: Few-shot Learning Evaluation of Universal Representations of Speech").
 The clips are concatenated without any other change.
+
+### Audio in other formats
+
+These three files check the audio conversion of the CLI (mp3 and m4a decoding, stereo to mono, resampling to 16 kHz).
+They are not used for the numerical comparison with the official implementation.
+
+| File | Format |
+| --- | --- |
+| `audio/en_clean_short.mp3` | mp3, 44.1 kHz stereo, 128 kbps (libmp3lame) |
+| `audio/en_clean_short.m4a` | AAC-LC in an MP4 container, 48 kHz stereo, 128 kbps |
+| `audio/en_clean_short_22k_stereo.wav` | wav, 22.05 kHz stereo, 16 bit |
+
+All three are made from the whole of `audio/en_clean_short.wav` by `tools/reference/dump_reference.py --audio-formats-only`.
+The script resamples with `torchaudio.functional.resample`, copies the one channel to both channels, and encodes with PyAV (the ffmpeg bundled in its wheel) with the bit-exact flags.
+Running the script again gives the same bytes in the same environment.
+The mp3 and m4a are lossy, so they are compared with the original by behavior (length and correlation), not sample by sample.
 
 ## Files in this directory
 
@@ -142,4 +159,4 @@ The leading batch dimension of size 1 is removed.
 
 ## Size
 
-The files in the repository total about 12.0 MB (12320 KiB by `du -sk fixtures`, including the 572 KB of `audio/split_cases.wav`), within the 20 MB budget.
+The files in the repository total about 13.2 MB (13504 KiB by `du -sk fixtures`, including the 1.2 MB of the three audios in other formats and the 572 KB of `audio/split_cases.wav`), within the 20 MB budget.
