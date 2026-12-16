@@ -15,9 +15,11 @@ anyhow.workspace = true
 clap.workspace = true
 hound.workspace = true
 rubato.workspace = true
+serde_json.workspace = true
 symphonia.workspace = true
 speech-cohere-transcribe2 = { path = "../speech-cohere-transcribe2" }
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
 speech-core = { path = "../speech-core" }

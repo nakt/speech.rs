@@ -1332,6 +1332,7 @@ dependencies = [
  "clap",
  "hound",
  "rubato",
+ "serde_json",
  "speech-cohere-transcribe2",
  "speech-core",
  "symphonia",
