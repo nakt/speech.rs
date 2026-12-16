@@ -3,7 +3,8 @@
 A pure-Rust, CPU-only inference implementation of [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0), built on [candle](https://github.com/huggingface/candle).
 
 > [!NOTE]
-> This is a hobby project, still in early development. Nothing works yet.
+> This is a hobby project, still in early development.
+> Transcription does not work yet: for now, `speech` can only convert the official model weights to a GGUF file.
 
 ## Motivation
 
@@ -15,6 +16,73 @@ Inspired by [speech.cpp](https://github.com/nyosegawa/speech.cpp), which runs sp
 - Pure Rust: no FFI to ggml or ONNX Runtime
 - Ship as a single executable, with model weights kept as separate files
 - Match the reference implementation (Hugging Face transformers) at the intermediate-tensor level
+
+## Tech Stack
+
+- Rust 1.100.1 (pinned in `rust-toolchain.toml`), edition 2024
+- [candle](https://github.com/huggingface/candle) (`candle-core`) for tensors and GGUF files
+- [clap](https://github.com/clap-rs/clap) for the command line
+- Python with [uv](https://docs.astral.sh/uv/), only for generating reference data from the official implementation
+
+## Directory Structure
+
+| Path | Contents |
+| --- | --- |
+| `crates/speech-core` | Model-independent parts (audio input, splitting of long audio); empty for now |
+| `crates/speech-cohere-transcribe2` | Cohere Transcribe 2: conversion to GGUF and reading of GGUF files |
+| `crates/speech-cli` | The `speech` command |
+| `docs/models/` | Specifications of the supported models |
+| `tools/reference/` | Script that dumps reference data from the official implementation |
+| `fixtures/` | Small reference data and test audio used by the tests |
+
+## Setup
+
+Build the `speech` command from source:
+
+```bash
+cargo build --release -p speech-cli
+```
+
+The binary is `target/release/speech` (`speech.exe` on Windows).
+Windows builds are also attached to [GitHub Releases](https://github.com/nakt/speech.rs/releases) for tagged versions.
+
+## Usage
+
+### Download the model
+
+Download the official Nano model files from Hugging Face with the [`hf`](https://huggingface.co/docs/huggingface_hub/guides/cli) command:
+
+```bash
+hf download CohereLabs/cohere-transcribe-2.0-nano \
+  model.safetensors config.json processor_config.json generation_config.json tokenizer.json \
+  --revision 5c711e69110b7a9759876fe2e1ad4d831ab7bdc8 \
+  --local-dir models/cohere-transcribe-2.0-nano
+```
+
+### Convert the model to GGUF
+
+```bash
+speech convert models/cohere-transcribe-2.0-nano -o models/cohere-transcribe-2.0-nano-f32.gguf
+```
+
+The GGUF file holds the weights in float32 together with the model configuration and the tokenizer, so the model is a single file.
+The output for Nano is about 1.8 GB.
+`--precision` selects the weight type; only `f32` is available for now.
+The layout of the file is described in [docs/models/cohere-transcribe2.md](docs/models/cohere-transcribe2.md).
+
+## Development
+
+Run the same checks as CI:
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+The tests use only the small data in `fixtures/` and do not need the model weights.
+
+To regenerate the reference data from the official implementation, see [tools/reference/README.md](tools/reference/README.md).
 
 ## License
 

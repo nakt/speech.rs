@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # The toolchain version comes from rust-toolchain.toml.
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release
+        run: cargo build --release -p speech-cli
+
+      - name: Upload speech.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: speech-windows-x86_64
+          path: target/release/speech.exe
+          if-no-files-found: error
+
+      # Manual runs (workflow_dispatch) stop at the artifact; only tag pushes create a Release.
+      - name: Create GitHub Release
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cp target/release/speech.exe "speech-${TAG}-windows-x86_64.exe"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TAG" --generate-notes
+          fi
+          gh release upload "$TAG" "speech-${TAG}-windows-x86_64.exe" --clobber

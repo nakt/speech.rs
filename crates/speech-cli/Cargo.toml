@@ -1,0 +1,16 @@
+[package]
+name = "speech-cli"
+description = "Command-line interface for speech.rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "speech"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+speech-cohere-transcribe2 = { path = "../speech-cohere-transcribe2" }

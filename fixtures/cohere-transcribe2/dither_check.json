@@ -1,0 +1,42 @@
+{
+  "en_clean_short.chunk0": {
+    "noise_equals_manual_seed_length_randn": true,
+    "official_vs_emulated_mt19937": {
+      "bit_exact": false,
+      "fraction_equal": 0.6407310366630554,
+      "length": 160320,
+      "max_abs_diff": 1.9371509552001953e-06
+    },
+    "seed": 160320
+  },
+  "ja_verbatim_long.chunk0": {
+    "noise_equals_manual_seed_length_randn": true,
+    "official_vs_emulated_mt19937": {
+      "bit_exact": false,
+      "fraction_equal": 0.6390102505683899,
+      "length": 526400,
+      "max_abs_diff": 2.1457672119140625e-06
+    },
+    "seed": 526400
+  },
+  "ja_verbatim_long.chunk1": {
+    "noise_equals_manual_seed_length_randn": true,
+    "official_vs_emulated_mt19937": {
+      "bit_exact": false,
+      "fraction_equal": 0.6403035521507263,
+      "length": 189760,
+      "max_abs_diff": 2.1457672119140625e-06
+    },
+    "seed": 189760
+  },
+  "ja_verbatim_short.chunk0": {
+    "noise_equals_manual_seed_length_randn": true,
+    "official_vs_emulated_mt19937": {
+      "bit_exact": false,
+      "fraction_equal": 0.6407310366630554,
+      "length": 160320,
+      "max_abs_diff": 1.9371509552001953e-06
+    },
+    "seed": 160320
+  }
+}

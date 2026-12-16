@@ -1,0 +1,70 @@
+{
+  "audio_chunk_index": [
+    [
+      0,
+      null
+    ]
+  ],
+  "audio_file": "audio/ja_verbatim_short.wav",
+  "batch_path_text": "ロスB数が小さいほど、磁気判定に関して星の活性が低下するわけです。",
+  "chunks": [
+    {
+      "end_sample": 160320,
+      "generated_ids": [
+        13764,
+        14261,
+        14067,
+        13822,
+        14578,
+        13916,
+        14421,
+        7445,
+        10495,
+        13895,
+        486,
+        418,
+        384,
+        14295,
+        15178,
+        14424,
+        13906,
+        14596,
+        1710,
+        15349,
+        13867,
+        14674,
+        14464,
+        13916,
+        15292,
+        14315,
+        3070,
+        12008,
+        1270,
+        13859,
+        3
+      ],
+      "mel_frames": 1003,
+      "prompt_ids": [
+        13764,
+        7,
+        4,
+        5,
+        221,
+        98
+      ],
+      "seed": 160320,
+      "start_sample": 0,
+      "text": "ロスB数が小さいほど、磁気判定に関して星の活性が低下するわけです。"
+    }
+  ],
+  "language": "ja",
+  "mode": "verbatim",
+  "model_revision": "5c711e69110b7a9759876fe2e1ad4d831ab7bdc8",
+  "name": "ja_verbatim_short",
+  "num_samples": 160320,
+  "sources": [
+    "ja_jp-1744__row_000641.wav"
+  ],
+  "text": "ロスB数が小さいほど、磁気判定に関して星の活性が低下するわけです。",
+  "transformers_commit": "c354f11433419623ffe961c10ff62c0293430883"
+}

@@ -1,0 +1,644 @@
+# Cohere Transcribe 2 Nano: model specification
+
+This note describes the structure and the preprocessing of `CohereLabs/cohere-transcribe-2.0-nano` at a level of detail sufficient to re-implement inference in Rust.
+It is the input for the reference-data tooling, the GGUF converter, and the later implementation milestones.
+Everything below was read from the files of the model repository and from the transformers implementation, not from the model card.
+
+## Sources and revisions
+
+| Item | Value |
+| --- | --- |
+| Model repository | `CohereLabs/cohere-transcribe-2.0-nano` (not gated, Apache-2.0) |
+| Model revision | `5c711e69110b7a9759876fe2e1ad4d831ab7bdc8` |
+| transformers repository | `huggingface/transformers`, branch `main` |
+| transformers commit | `c354f11433419623ffe961c10ff62c0293430883` (committed 2026-12-09T23:09:15Z) |
+| `model_type` | `cohere_asr_v2` |
+| Model class | `CohereAsrV2ForConditionalGeneration` |
+| Processor class | `CohereAsrV2Processor`, with the feature extractor `CohereAsrFeatureExtractor` |
+
+The transformers files read, all at the commit above:
+
+- `src/transformers/models/cohere_asr_v2/configuration_cohere_asr_v2.py`
+- `src/transformers/models/cohere_asr_v2/modeling_cohere_asr_v2.py`
+- `src/transformers/models/cohere_asr_v2/processing_cohere_asr_v2.py`
+- `src/transformers/models/cohere_asr/feature_extraction_cohere_asr.py` (the feature extractor of `cohere_asr_v2` is registered in `models/auto/feature_extraction_auto.py` as `CohereAsrFeatureExtractor` and lives in the `cohere_asr` package)
+- `src/transformers/conversion_mapping.py` (entry `cohere_asr_v2`: the renaming from checkpoint tensor names to transformers names)
+- `src/transformers/audio_utils.py` (`mel_filter_bank`, `hertz_to_mel`, `mel_to_hertz`)
+
+The reference implementation is run on CPU in float32.
+The checkpoint stores weights in bfloat16, and every computation described here is done after converting them to float32.
+
+Cross-checks used while writing this note:
+
+- nyosegawa/speech.cpp `docs/models/cohere-transcribe.md` and `src/families/cohere-transcribe/frontend.cpp` agree with the long-audio splitting and the dither procedure described below.
+
+## Files of the model repository
+
+All files listed in the repository at the revision above.
+"Used" means the file is needed to run transcription.
+
+| File | Used | Purpose |
+| --- | --- | --- |
+| `model.safetensors` | yes | Weights, 939 tensors, bfloat16 except 24 int64 scalars (see [Tensor inventory](#tensor-inventory)) |
+| `config.json` | yes | Encoder and decoder hyperparameters |
+| `processor_config.json` | yes | Feature extractor settings, the prompt template, word-alignment settings |
+| `generation_config.json` | yes | Special token ids and `max_length` of decoding |
+| `tokenizer.json` | yes | BPE tokenizer: vocabulary, merges, normalizer, decoder, 255 added (special) tokens |
+| `chat_template.jinja` | no | Builds the decoder prompt string; the prompt is simple enough to build directly (see [Decoder prompt](#decoder-prompt)) |
+| `tokenizer_config.json`, `special_tokens_map.json` | no | Names of bos, eos, pad and unk; the same ids are in `config.json` and `generation_config.json` |
+| `fp8_scales.safetensors` | no | Per-layer float32 scales for an FP8 GPU runtime (metadata format `fast-gpu-asr.cohere-fp8-scales.v2`); not part of the official transformers path |
+| `alignment_tokenizer/` (`tokenizer.json`, `tokenizer_config.json`) | no | Vocabulary of the word-timestamp CTC head, used only by `align_word_timestamps` |
+| `README.md`, `assets/*.png` | no | Model card and images |
+| `tests/audio/*.wav`, `tests/samples.json` | no | FLEURS sample clips and their expected texts, two clips per language; candidates for test audio |
+| `.gitattributes` | no | Git LFS settings |
+
+## Configuration
+
+Values from `config.json`.
+Keys that are not in `config.json` and are taken from the defaults of the transformers configuration classes are marked "default".
+
+### Encoder hyperparameters
+
+| Parameter | Value |
+| --- | --- |
+| `hidden_size` | 768 |
+| `num_hidden_layers` | 24 |
+| `num_attention_heads` | 8 (`head_dim` = 768 / 8 = 96; `num_key_value_heads` is forced equal to the head count, so there is no GQA) |
+| `intermediate_size` | 2304 |
+| `hidden_act` | `silu` |
+| `rms_norm_eps` | 2.44140625e-10 (that is 2^-32) |
+| `rope_parameters` | `rope_type` `default`, `rope_theta` 10000.0 |
+| `attention_bias` | false (q, k, v projections have no bias) |
+| `mlp_bias` | true (feed-forward projections have a bias) |
+| `convolution_bias` | true |
+| `conv_kernel_size` | 9 (depthwise convolution in the conformer convolution module) |
+| `subsampling_factor` | 8 |
+| `subsampling_conv_channels` | 256 |
+| `subsampling_conv_kernel_size` | 3 |
+| `subsampling_conv_stride` | 2 |
+| `num_mel_bins` | 128 |
+| `subsampler_hidden_act` | `silu` (default; `config.json` carries the key `subsampling_act` with the same value, which is not a field of the configuration class) |
+| `max_position_embeddings` | 5000 (default; only sizes a cache, the rotary embedding is computed from positions on the fly) |
+
+### Decoder hyperparameters
+
+| Parameter | Value |
+| --- | --- |
+| `vocab_size` | 16384 |
+| `hidden_size` | 1024 |
+| `num_hidden_layers` | 4 |
+| `num_attention_heads` | 8 |
+| `num_key_value_heads` | 4 (grouped-query attention, 2 query heads per key-value head) |
+| `head_dim` | 128 (so the attention width is 8 x 128 = 1024 for queries and 4 x 128 = 512 for keys and values in self-attention) |
+| `intermediate_size` | 3072 |
+| `hidden_act` | `silu` |
+| `rms_norm_eps` | 2.44140625e-10 |
+| `rope_parameters` | `rope_type` `default`, `rope_theta` 10000.0 (`partial_rotary_factor` is 1.0, so all 128 dimensions are rotated) |
+| `attention_bias`, `mlp_bias` | false, false |
+| `max_position_embeddings` | 4096 |
+| `encoder_hidden_size` | 768 |
+
+### Top level
+
+| Parameter | Value |
+| --- | --- |
+| `dtype` | bfloat16 |
+| `vocab_size` | 16384 |
+| `tie_word_embeddings` | true (the output projection reuses the token embedding matrix) |
+| `pad_token_id` | 2 (`<pad>`) |
+| `bos_token_id` | 4 (`<\|startoftranscript\|>`) |
+| `eos_token_id` | 3 (`<\|endoftext\|>`) |
+| `decoder_start_token_id` | 13764 (the token `▁`) |
+| `alignment_head_config` | word-timestamp and word-boundary heads, not needed for transcription (see [Alignment heads](#alignment-heads)) |
+
+### Keys in `config.json` that the implementation does not read
+
+`qk_norm`, `feed_forward_residual_scale`, `attention_output_bias` and `subsampling_act` appear in the encoder section of `config.json` but are not fields of `CohereAsrV2EncoderConfig`.
+The implementation hard-codes the corresponding behavior with the same values: QK normalization is always applied, the attention output projection always has a bias, the feed-forward residual scale is the literal `0.5`, and the subsampling activation defaults to `silu`.
+A re-implementation can hard-code the same.
+
+## Audio front end
+
+The front end is `CohereAsrFeatureExtractor.__call__`.
+Settings come from the `feature_extractor` section of `processor_config.json`.
+
+| Parameter | Value |
+| --- | --- |
+| `sampling_rate` | 16000 (other rates raise an error; no resampling is done by the feature extractor) |
+| `feature_size` (mel bins) | 128 |
+| `n_fft` | 512 |
+| `win_length` | 400 (25 ms) |
+| `hop_length` | 160 (10 ms) |
+| `preemphasis` | 0.97 |
+| `dither` | 1e-05 |
+| `padding_value`, `padding_side` | 0.0, `right` |
+| `max_audio_clip_s` | 35 |
+| `overlap_chunk_second` | 5 |
+
+`min_energy_window_samples` (1600) is not in `processor_config.json`; it is the class default.
+
+### Procedure
+
+Input is mono float32 audio at 16 kHz with samples in [-1, 1].
+The steps, for one chunk of `L` samples (long audio is first split into chunks, see [Long audio](#long-audio)):
+
+1. Dither: add `dither * noise[i]` to sample `i` for `i` in `0 .. L`, in float32, with the noise defined in [Dither](#dither).
+2. Pre-emphasis: `y[0] = x[0]` and `y[t] = x[t] - 0.97 * x[t-1]` for `t >= 1`.
+   The dithered samples are the input `x`.
+   In a padded batch the padding region is set to 0 afterwards; for a single chunk there is no padding.
+3. STFT: `torch.stft` with `n_fft = 512`, `hop_length = 160`, `win_length = 400`, `center = True`, `pad_mode = "constant"` (zero padding of `n_fft / 2 = 256` samples on both sides), `return_complex = True`.
+   - The window is `torch.hann_window(400, periodic=False)`, the symmetric Hann window `w[n] = 0.5 - 0.5 * cos(2 * pi * n / 399)` for `n` in `0 .. 399`.
+   - The window is zero-padded on both sides to 512 samples, 56 zeros each (centered), as `torch.stft` does for `win_length < n_fft`.
+   - Frame `t` covers input samples `t * 160 - 256 .. t * 160 + 256`.
+   - The result has `L // 160 + 1` frames and 257 frequency bins.
+4. Power spectrum: `|X|^2`.
+   The implementation computes `sqrt(re^2 + im^2)^2`, which equals `re^2 + im^2` up to rounding.
+5. Mel filter bank: `mel = F @ power`, where `F` has shape (128, 257), see [Mel filter bank](#mel-filter-bank).
+6. Log: `log(mel + 2^-24)` (natural logarithm; `2^-24` is `LOG_ZERO_GUARD_VALUE`).
+7. Layout: transpose to (frames, 128).
+8. Valid length: `T = L // 160` frames are valid.
+   The extra last frame (index `T`) produced by `center = True` is excluded: the attention mask is `frame_index < T`.
+9. Normalization: for each of the 128 mel bins independently, over the `T` valid frames only,
+   - `mean = sum(x[0..T]) / T`,
+   - `var = sum((x[0..T] - mean)^2) / (T - 1)` (unbiased, divisor `T - 1`),
+   - `x = (x - mean) / (sqrt(var) + 1e-5)`,
+   - then frames at or beyond `T` are multiplied by 0.
+   The constant is `EPSILON = 1e-5` and it is added to the standard deviation, not to the variance.
+
+The output `input_features` has shape (`T + 1`, 128) per chunk, with the last row set to zero, and `attention_mask` has `T` ones followed by one zero.
+A batch is right-padded to the longest chunk; this note describes one chunk at a time.
+
+### Mel filter bank
+
+Built by `transformers.audio_utils.mel_filter_bank(num_frequency_bins=257, num_mel_filters=128, min_frequency=0.0, max_frequency=8000.0, sampling_rate=16000, norm="slaney", mel_scale="slaney", dtype=float32)`.
+
+- Slaney mel scale: for `f < 1000` Hz, `mel = 3 f / 200`; for `f >= 1000`, `mel = 15 + ln(f / 1000) * 27 / ln(6.4)`.
+  The inverse is `f = 200 mel / 3` below 15 mel and `f = 1000 * exp((mel - 15) * ln(6.4) / 27)` above.
+- 130 points are spaced linearly in mel between `mel(0)` and `mel(8000)` (`np.linspace(mel_min, mel_max, 130)`) and converted back to Hz: `f_0 .. f_129`.
+- FFT bin frequencies are `k * 31.25` Hz for `k` in `0 .. 256` (`np.linspace(0, 8000, 257)`).
+- The triangles are built in the Hz domain.
+  For filter `m` in `0 .. 127` and bin frequency `g`: `down = (g - f_m) / (f_{m+1} - f_m)`, `up = (f_{m+2} - g) / (f_{m+2} - f_{m+1})`, `weight = max(0, min(down, up))`.
+- Slaney area normalization: filter `m` is multiplied by `2 / (f_{m+2} - f_m)`.
+- The triangles are computed in float64 and cast to float32 before the normalization (documented behavior of `mel_filter_bank`, bit-exact with `librosa.filters.mel(norm="slaney")`).
+  The matrix is stored transposed, as (128, 257), and applied as `F @ power`.
+
+`model.safetensors` also contains `preprocessor.featurizer.fb` (shape 1 x 128 x 257) and `preprocessor.featurizer.window` (shape 400), both bfloat16.
+transformers ignores them (`_keys_to_ignore_on_load_unexpected = [r"preprocessor\.featurizer\..*"]`) and computes the filter bank and the window as described above in float32.
+The reference data follows the computed values, not these stored tensors.
+
+### Dither
+
+- Amplitude: `1e-05` (`dither` in `processor_config.json`), multiplied with standard-normal noise and added to samples in [-1, 1].
+- Enabled at inference: yes.
+  `_apply_dither` runs unconditionally in `__call__` whenever `dither > 0`; there is no training flag.
+  Setting `dither` to 0.0 would disable it.
+- Seeded and deterministic: yes.
+  For every chunk, a fresh `torch.Generator` on the device of the waveform (CPU) is created and `manual_seed(valid_samples)` is called, where `valid_samples` is the number of samples of the chunk (`L`).
+  Then `torch.randn(L, dtype=float32, generator=generator)` supplies the noise.
+  The noise therefore depends only on the chunk length, and is the same for any batch composition.
+- Random number generator: the PyTorch CPU generator, which is a Mersenne Twister (`mt19937`) seeded with the low 32 bits of the seed.
+  The procedure to reproduce `torch.randn` for a float32 tensor of 16 or more elements, as implemented by speech.cpp (`torch_randn`) and reported by it to match the official features:
+  1. Draw `L` uniform floats: `u = (mt19937() & (2^24 - 1)) * 2^-24`.
+  2. For each consecutive block of 16 values `d[0..16]`: for `j` in `0 .. 8`, `u1 = 1 - d[j]`, `u2 = d[j+8]`, `radius = sqrt(-2 * ln(u1))`, `theta = 2 * pi * u2`, `d[j] = radius * cos(theta)`, `d[j+8] = radius * sin(theta)` (all float32).
+  3. If `L` is not a multiple of 16, the last 16 values (positions `L-16 .. L`) are overwritten with 16 fresh uniform draws that go through the same step 2.
+  A chunk with fewer than 16 samples follows a different code path in PyTorch; such chunks are not produced by real audio.
+  The reference-data tooling ran this check (see `fixtures/cohere-transcribe2/README.md` and `fixtures/cohere-transcribe2/dither_check.json`):
+  - `torch.randn(L)` from a `torch.Generator` seeded with `manual_seed(L)` is bit-exactly equal to the noise of the official feature extractor.
+  - A re-implementation of the procedure above (mt19937 plus Box-Muller) differs from the official noise by at most about 2e-6, and about 64 % of the values are bit-exactly equal; the difference comes from the `log`, `cos` and `sin` implementations.
+  The reference-data tooling stores both the seed and the noise itself so that a Rust implementation can be checked against it.
+
+## Encoder
+
+Name in code: `CohereAsrV2Encoder`.
+The structure is a Conformer with macaron feed-forward modules, pre-RMSNorm, rotary position embeddings and per-head QK normalization.
+Checkpoint tensor prefix: `encoder.`.
+
+Data flow:
+
+```text
+input_features (frames, 128)
+  -> subsampling (8x in time)         encoder.pre_encode.*
+  -> 24 x conformer block             encoder.layers.{i}.*
+  -> RMSNorm                          encoder.final_norm
+  -> encoder output (T', 768)
+```
+
+### Subsampling
+
+`CohereAsrV2EncoderSubsamplingConv2D`.
+The input is treated as a one-channel image of height = time (frames) and width = 128 mel bins, shape (1, frames, 128).
+
+| Index | Layer | Checkpoint tensors |
+| --- | --- | --- |
+| 0 | Conv2d(1 -> 256), kernel 3x3, stride 2, padding 1 | `encoder.pre_encode.conv.0.{weight,bias}` |
+| 1 | SiLU | none |
+| 2 | Conv2d depthwise (256 channels, `groups = 256`), kernel 3x3, stride 2, padding 1 | `encoder.pre_encode.conv.2.*` |
+| 3 | Conv2d pointwise 256 -> 256, kernel 1x1 | `encoder.pre_encode.conv.3.*` |
+| 4 | SiLU | none |
+| 5 | Conv2d depthwise, as index 2 | `encoder.pre_encode.conv.5.*` |
+| 6 | Conv2d pointwise, as index 3 | `encoder.pre_encode.conv.6.*` |
+| 7 | SiLU | none |
+
+- The number of strided convolutions is `log2(subsampling_factor) = 3`.
+- Both axes are halved three times: time `L -> floor((L - 1) / 2) + 1` per stage, mel `128 -> 64 -> 32 -> 16`.
+- After the last SiLU the tensor (256, T', 16) is rearranged to (T', 256 * 16 = 4096) with the channel as the slower index (flatten order `c * 16 + f`), then a Linear 4096 -> 768 with bias (`encoder.pre_encode.out.{weight,bias}`, weight shape (768, 4096)).
+- Valid-frame masking: the input frames are multiplied by the attention mask before the first convolution, and after every Conv2d the output frames at or beyond the current valid length are multiplied by 0.
+  The valid length after each strided convolution is `(len - 1) // 2 + 1`; pointwise convolutions keep it.
+  Consequence for a single chunk: the zeroed last STFT frame produces one extra output frame at the end whenever it changes the rounded length, and that frame is masked out afterwards (see below).
+  Computing the subsampling over the `T` valid frames only, with zero padding at the edges, gives the same values on the valid frames.
+- Encoder valid length: three applications of `n -> (n - 1) // 2 + 1` to `T`, which is `ceil(T / 8)`.
+  The tensor itself has the length obtained from `T + 1` frames and can be one frame longer; frames beyond the valid length are masked in attention (below) and zeroed in the convolution module.
+
+### Rotary position embedding
+
+- `rope_theta = 10000`, `dim = head_dim = 96`, `inv_freq[k] = 1 / theta^(2k / 96)` for `k` in `0 .. 48`.
+- Positions are `0 .. T'-1` for the encoder sequence of each chunk (no offset).
+- `freqs = position * inv_freq`, `emb = concat(freqs, freqs)`, `cos = cos(emb)`, `sin = sin(emb)` (computed in float32).
+- Rotation is the "rotate half" form: `x' = x * cos + rotate_half(x) * sin`, where `rotate_half(x) = concat(-x[48..96], x[0..48])`.
+- Applied to queries and keys, after QK normalization.
+
+### Conformer block
+
+`CohereAsrV2EncoderBlock`, 24 blocks, `hidden_size = 768`.
+All RMSNorms are `x * rsqrt(mean(x^2) + eps) * weight`, with the mean over the last dimension, computed in float32, `eps = 2.44140625e-10`.
+
+```text
+x = x + 0.5 * FFN1( norm_feed_forward1(x) )
+x = x + SelfAttention( norm_self_att(x) )
+x = x + ConvModule( norm_conv(x) )
+x = x + 0.5 * FFN2( norm_feed_forward2(x) )
+```
+
+There is no norm after the last residual of a block.
+The block outputs go to the next block, and after block 23 a final RMSNorm (`encoder.final_norm`) is applied.
+
+Feed-forward module (`feed_forward1`, `feed_forward2`): SwiGLU with bias.
+
+```text
+FFN(x) = down_proj( silu(gate_proj(x)) * up_proj(x) )
+```
+
+with `gate_proj`, `up_proj`: 768 -> 2304 and `down_proj`: 2304 -> 768, all with bias.
+
+Self-attention (`self_attn`): bidirectional multi-head attention, 8 heads of 96.
+
+1. `q = linear_q(x)`, `k = linear_k(x)`, `v = linear_v(x)`, each 768 -> 768 without bias; reshape to (heads = 8, T', 96).
+2. `q = RMSNorm_q(q)`, `k = RMSNorm_k(k)`, applied per head over the 96 dimensions with weights `q_norm.weight`, `k_norm.weight` of shape (96); `v` is not normalized.
+3. Rotary embedding on `q` and `k`.
+4. `scores = q k^T / sqrt(96)`, keys at invalid (padded or beyond-valid-length) positions masked out, softmax in float32, `out = softmax(scores) v`.
+5. Heads concatenated and `linear_out`: 768 -> 768 with bias.
+
+Convolution module (`conv`), input and output shape (T', 768):
+
+1. Transpose to (768, T').
+2. `pointwise_conv1`: Conv1d 768 -> 1536, kernel 1, with bias.
+3. GLU over the channel dimension: `out = a * sigmoid(b)`, where `a` is the first 768 channels and `b` the last 768.
+4. Frames beyond the valid length are set to 0.
+5. `depthwise_conv`: Conv1d 768 -> 768, kernel 9, stride 1, padding 4, `groups = 768`, with bias.
+6. `batch_norm`: BatchNorm1d(768) in inference mode, using `running_mean`, `running_var`, `weight`, `bias` and the PyTorch default `eps = 1e-5`: `(x - running_mean) / sqrt(running_var + 1e-5) * weight + bias`.
+7. SiLU (`hidden_act`).
+8. `pointwise_conv2`: Conv1d 768 -> 768, kernel 1, with bias.
+9. Transpose back to (T', 768).
+
+The residual of the convolution module is added with scale 1 (no 0.5).
+
+## Decoder
+
+Name in code: `CohereAsrV2Decoder`, plus `CohereAsrV2MultiModalProjector`.
+Checkpoint tensor prefix: `transf_decoder._decoder.`.
+It is an autoregressive Transformer decoder with pre-RMSNorm, rotary positions, grouped-query self-attention, cross-attention over the encoder, and a SwiGLU feed-forward.
+
+Data flow:
+
+```text
+token ids -> embedding (16384 x 1024)
+encoder output (T', 768) -> encoder_bridge Linear 768 -> 1024, no bias  (encoder_states)
+4 x decoder layer
+final RMSNorm (transf_decoder._decoder.final_norm)
+logits = hidden @ embedding^T                (tied output projection, no bias)
+```
+
+- The embedding is a plain lookup without scaling.
+  There is no separate output projection tensor in the checkpoint; the logits use the transpose of `transf_decoder._decoder.embedding.token_embedding.weight`.
+- `encoder_states` is computed once per audio chunk and used by the cross-attention of every layer and step.
+
+Decoder layer (`CohereAsrV2DecoderLayer`), with the checkpoint names in parentheses:
+
+```text
+x = x + SelfAttention( RMSNorm_1(x) )                     (self_norm, self_attention)
+x = x + CrossAttention( RMSNorm_2(x), encoder_states )    (cross_norm, cross_attention)
+x = x + FFN( RMSNorm_3(x) )                               (ffn_norm, ffn)
+```
+
+Self-attention (`self_attention`): causal, grouped-query.
+
+1. `q_proj`: 1024 -> 1024 (8 heads of 128); `k_proj`, `v_proj`: 1024 -> 512 (4 key-value heads of 128); `o_proj`: 1024 -> 1024.
+   None has a bias.
+2. Per-head RMSNorm of `q` and `k` over the 128 dimensions (`q_norm.weight`, `k_norm.weight`, shape (128)); `v` is not normalized.
+3. Rotary embedding on `q` and `k`: `theta = 10000`, `dim = 128`, rotate-half form, as in the encoder, with `position = (number of tokens already in the cache) + index within the current input`.
+4. Key and value heads are repeated 2 times each (`repeat_interleave` order: query head `h` uses key-value head `h // 2`).
+5. `scores = q k^T / sqrt(128)`, causal mask, softmax in float32.
+
+Cross-attention (`cross_attention`): full attention over the encoder frames, no rotary embedding.
+
+1. `q_proj`, `k_proj`, `v_proj`, `o_proj`: all 1024 -> 1024 without bias, 8 heads of 128 (no grouping).
+   `k_proj` and `v_proj` read `encoder_states` (width 1024 after the bridge).
+2. Per-head RMSNorm on `q` and `k` (`q_norm`, `k_norm`, shape (128)); `v` is not normalized.
+3. `scores = q k^T / sqrt(128)`, keys at invalid encoder frames masked out, softmax in float32.
+4. Keys and values are computed once and reused for all decoding steps.
+
+Feed-forward (`ffn`): `down_proj( silu(gate_proj(x)) * up_proj(x) )`, with `gate_proj`, `up_proj`: 1024 -> 3072, `down_proj`: 3072 -> 1024, no bias.
+
+## Decoder prompt
+
+The decoder is run on a prompt and then generates the transcript tokens.
+
+### Prompt tokens
+
+The prompt is six tokens, in this order:
+
+| Position | Token | Id | Meaning |
+| --- | --- | --- | --- |
+| 0 | `▁` | 13764 | Decoder start token (`decoder_start_token_id`), added by the processor |
+| 1 | `<\|startofcontext\|>` | 7 | Fixed |
+| 2 | `<\|startoftranscript\|>` | 4 | Fixed (also `bos_token_id`) |
+| 3 | `<\|pnc\|>` | 5 | Fixed; punctuation and capitalization on; there is no switch for it in the API |
+| 4 | `<\|verbatim\|>` or `<\|clean\|>` | 221 or 222 | Transcript mode |
+| 5 | language token or `<\|unklang\|>` | see below | Language |
+
+- Transcript mode: `<|verbatim|>` keeps fillers and repetitions, `<|clean|>` removes them.
+  The processor default is `verbatim` (`prompt_slots.transcript_mode.default` in `processor_config.json`).
+- Language: one of the 14 supported languages, or `<|unklang|>` (id 21) when the language is not given and the model detects it.
+  The chat template accepts exactly these 14 and raises an error for others.
+
+| Language | Token | Id | Language | Token | Id |
+| --- | --- | --- | --- | --- | --- |
+| ar | `<\|ar\|>` | 28 | it | `<\|it\|>` | 97 |
+| de | `<\|de\|>` | 76 | ja | `<\|ja\|>` | 98 |
+| el | `<\|el\|>` | 77 | ko | `<\|ko\|>` | 110 |
+| en | `<\|en\|>` | 62 | nl | `<\|nl\|>` | 60 |
+| es | `<\|es\|>` | 169 | pl | `<\|pl\|>` | 148 |
+| fr | `<\|fr\|>` | 69 | pt | `<\|pt\|>` | 149 |
+| vi | `<\|vi\|>` | 194 | zh | `<\|zh\|>` | 50 |
+
+How the prompt is built in transformers:
+
+- `chat_template.jinja` renders the string `<|startofcontext|><|startoftranscript|><|pnc|>` followed by `<|{transcript_mode}|>` and `<|{language}|>` (or `<|unklang|>`).
+- The processor tokenizes it with `add_special_tokens = False`; each special token maps to a single id.
+- The processor then prepends the id of `▁` (13764), which no text tokenizes to by itself, to form `decoder_input_ids`.
+- `processor_config.json` lists the same template under `prompt_template`: `["▁", "<|startofcontext|>", "<|startoftranscript|>", "<|pnc|>", "<|{transcript_mode}|>", "<|{language}|>"]`.
+
+The whole prompt is processed in one forward pass (positions 0 to 5), and each following step feeds the previous token with the position equal to the number of tokens already processed.
+
+### Generation
+
+- Decoding is greedy (the default of `generate`: no sampling, one beam); `generation_config.json` contains no sampling parameters, no suppressed tokens and no forced tokens.
+- End condition: the token `<|endoftext|>` (id 3, `eos_token_id`) is generated.
+- Maximum length: `max_length = 512` from `generation_config.json`.
+  In `generate`, `max_length` counts the whole decoder sequence including the six prompt tokens, so at most 506 tokens are generated.
+  speech.cpp reports the same limit (506 tokens per chunk).
+  `max_new_tokens` is not set anywhere, so this limit comes from the configuration file, not from the code of the model.
+- The returned sequence contains the prompt; the text is obtained by decoding with special tokens skipped (`skip_special_tokens=True`) and stripping surrounding whitespace.
+
+### Tokenizer
+
+`tokenizer.json` is a byte-fallback BPE tokenizer.
+
+- Model: BPE with 16384 vocabulary entries and 23069 merges, `byte_fallback = true`, `fuse_unk = true`, `unk_token = <unk>`.
+- Normalizer: a sequence of a `Precompiled` character map (SentencePiece-style), `Prepend("▁")` and `Replace(" ", "▁")`.
+- No pre-tokenizer.
+- Decoder: `Replace("▁", " ")`, `ByteFallback`, `Fuse`, `Strip(" ", 1 at the start)`.
+- Added tokens: 255 special tokens with ids 0 to 254, among them `<unk>` (0), `<|nospeech|>` (1), `<pad>` (2), `<|endoftext|>` (3), `<|startoftranscript|>` (4), `<|pnc|>` (5), `<|startofcontext|>` (7), `<|unklang|>` (21), `<|verbatim|>` (221), `<|clean|>` (222) and the language tokens.
+  The byte tokens `<0x00>` to `<0xFF>` have ids 255 to 510.
+- `▁` is id 13764.
+
+## Long audio
+
+The splitting is implemented in `CohereAsrFeatureExtractor`, not in the model.
+
+Where each value is decided:
+
+| Value | Number | Decided by |
+| --- | --- | --- |
+| `max_audio_clip_s` | 35 s (560000 samples) | `feature_extractor.max_audio_clip_s` in `processor_config.json` (the class default is also 35.0) |
+| `overlap_chunk_second` | 5 s (80000 samples) | `feature_extractor.overlap_chunk_second` in `processor_config.json` (the class default is also 5.0) |
+| Length above which splitting starts | 30 s | Implementation code: `fast_path_threshold_s = max(0, max_audio_clip_s - overlap_chunk_second)` in `CohereAsrFeatureExtractor.__call__`; not a configuration key |
+| Energy window | 1600 samples (0.1 s) | Implementation code: `min_energy_window_samples`, a constructor default not present in `processor_config.json` |
+
+Procedure for one audio of `N` samples, with `chunk_size = round(35 * 16000) = 560000` and `context = round(5 * 16000) = 80000`:
+
+1. If `N / 16000 <= 30`, the audio is one chunk, unsplit.
+2. Otherwise it is split by `_split_audio_chunks_energy`:
+   1. If `N <= chunk_size`, the result is a single chunk (the whole audio; a 30 to 35 s audio is not cut).
+   2. Otherwise, with `idx = 0`, repeat:
+      1. If `idx + chunk_size >= N`: emit `(idx, N)` and stop.
+      2. `search_start = max(idx, idx + chunk_size - context)` and `search_end = min(idx + chunk_size, N)`.
+      3. If `search_end <= search_start`, `split = idx + chunk_size`; otherwise `split` is the result of the energy search below.
+      4. `split = max(idx + 1, min(split, N))`.
+      5. Emit `(idx, split)` and set `idx = split`.
+3. The chunks do not overlap.
+   Each is decoded independently, with the same prompt.
+
+Energy search (`_find_split_point_energy(waveform, start, end)`), on the waveform before dither and pre-emphasis:
+
+- If `end - start <= 1600`, return `(start + end) // 2`.
+- Otherwise, for `i` in `range(0, (end - start) - 1600, 1600)` (the range excludes its upper bound, so the last 1600-sample window at the very end is never tested): `energy = sqrt(mean(x[start + i .. start + i + 1600]^2))` in float32.
+- Return `start + i` of the first window with the smallest energy (strict `<` comparison, so ties keep the earlier one).
+  The returned point is the start of the quietest window.
+
+The dither of each chunk is seeded with that chunk's own length, as described in [Dither](#dither).
+
+Text joining (`CohereAsrV2Processor.decode` with `audio_chunk_index`, and `_reassemble_chunk_texts`):
+
+1. Each chunk is decoded to text and stripped.
+2. Empty or whitespace-only chunk texts are dropped.
+3. The first text is right-stripped, the others are stripped on both sides.
+4. They are joined with an empty string when the language of the prompt is `ja` or `zh`, and with one space otherwise.
+5. When the language is not given (`<|unklang|>`), the join is empty if more than half of the letters of the unspaced joined text are Chinese characters or kana, and a space otherwise.
+   A letter is a character whose Unicode category starts with `L`.
+   The character ranges counted as Chinese or kana are 0x4E00-0x9FFF, 0x3400-0x4DBF, 0x20000-0x2A6DF, 0x2A700-0x2B73F, 0x2B740-0x2B81F, 0x2B820-0x2CEAF, 0xF900-0xFAFF, 0x2F800-0x2FA1F, 0x3040-0x30FF, 0x31F0-0x31FF and 0xFF66-0xFF9F.
+
+## Tensor inventory
+
+From the header of `model.safetensors` (the 8-byte little-endian header length followed by the JSON header).
+The file has 939 tensors and 456,018,847 elements; the 24 int64 scalars account for the 24 elements beyond the 456,018,823 parameters reported by the Hugging Face API.
+
+File metadata: `{"residual_stream_scale": "64"}`.
+Nothing in the transformers implementation reads this key, and no scaling by 64 appears in the transformers code or its tensor renaming.
+
+All tensors are BF16 except `encoder.layers.{i}.conv.batch_norm.num_batches_tracked`, which is I64 with shape `[]`.
+In shapes, `i` is the layer index.
+Weights of Linear layers are stored as (out, in); Conv layers as (out, in / groups, kernel...).
+
+### Encoder tensors
+
+Layer index `i` runs over 0 to 23.
+
+| Tensor name | Shape | dtype |
+| --- | --- | --- |
+| `encoder.pre_encode.conv.0.weight` / `.bias` | (256, 1, 3, 3) / (256) | BF16 |
+| `encoder.pre_encode.conv.2.weight` / `.bias` (depthwise) | (256, 1, 3, 3) / (256) | BF16 |
+| `encoder.pre_encode.conv.3.weight` / `.bias` (pointwise) | (256, 256, 1, 1) / (256) | BF16 |
+| `encoder.pre_encode.conv.5.weight` / `.bias` (depthwise) | (256, 1, 3, 3) / (256) | BF16 |
+| `encoder.pre_encode.conv.6.weight` / `.bias` (pointwise) | (256, 256, 1, 1) / (256) | BF16 |
+| `encoder.pre_encode.out.weight` / `.bias` | (768, 4096) / (768) | BF16 |
+| `encoder.layers.{i}.norm_feed_forward1.weight` | (768) | BF16 |
+| `encoder.layers.{i}.feed_forward1.gate_proj.weight` / `.bias` | (2304, 768) / (2304) | BF16 |
+| `encoder.layers.{i}.feed_forward1.up_proj.weight` / `.bias` | (2304, 768) / (2304) | BF16 |
+| `encoder.layers.{i}.feed_forward1.down_proj.weight` / `.bias` | (768, 2304) / (768) | BF16 |
+| `encoder.layers.{i}.norm_self_att.weight` | (768) | BF16 |
+| `encoder.layers.{i}.self_attn.linear_q.weight` | (768, 768) | BF16 |
+| `encoder.layers.{i}.self_attn.linear_k.weight` | (768, 768) | BF16 |
+| `encoder.layers.{i}.self_attn.linear_v.weight` | (768, 768) | BF16 |
+| `encoder.layers.{i}.self_attn.q_norm.weight` | (96) | BF16 |
+| `encoder.layers.{i}.self_attn.k_norm.weight` | (96) | BF16 |
+| `encoder.layers.{i}.self_attn.linear_out.weight` / `.bias` | (768, 768) / (768) | BF16 |
+| `encoder.layers.{i}.norm_conv.weight` | (768) | BF16 |
+| `encoder.layers.{i}.conv.pointwise_conv1.weight` / `.bias` | (1536, 768, 1) / (1536) | BF16 |
+| `encoder.layers.{i}.conv.depthwise_conv.weight` / `.bias` | (768, 1, 9) / (768) | BF16 |
+| `encoder.layers.{i}.conv.batch_norm.weight` / `.bias` | (768) / (768) | BF16 |
+| `encoder.layers.{i}.conv.batch_norm.running_mean` / `.running_var` | (768) / (768) | BF16 |
+| `encoder.layers.{i}.conv.batch_norm.num_batches_tracked` | () | I64 |
+| `encoder.layers.{i}.conv.pointwise_conv2.weight` / `.bias` | (768, 768, 1) / (768) | BF16 |
+| `encoder.layers.{i}.norm_feed_forward2.weight` | (768) | BF16 |
+| `encoder.layers.{i}.feed_forward2.gate_proj.weight` / `.bias` | (2304, 768) / (2304) | BF16 |
+| `encoder.layers.{i}.feed_forward2.up_proj.weight` / `.bias` | (2304, 768) / (2304) | BF16 |
+| `encoder.layers.{i}.feed_forward2.down_proj.weight` / `.bias` | (768, 2304) / (768) | BF16 |
+| `encoder.final_norm.weight` | (768) | BF16 |
+
+### Decoder tensors
+
+Layer index `i` runs over 0 to 3.
+
+| Tensor name | Shape | dtype |
+| --- | --- | --- |
+| `transf_decoder._decoder.embedding.token_embedding.weight` | (16384, 1024) | BF16 |
+| `transf_decoder._decoder.encoder_bridge.weight` | (1024, 768) | BF16 |
+| `transf_decoder._decoder.layers.{i}.self_norm.weight` | (1024) | BF16 |
+| `transf_decoder._decoder.layers.{i}.self_attention.q_proj.weight` | (1024, 1024) | BF16 |
+| `transf_decoder._decoder.layers.{i}.self_attention.k_proj.weight` | (512, 1024) | BF16 |
+| `transf_decoder._decoder.layers.{i}.self_attention.v_proj.weight` | (512, 1024) | BF16 |
+| `transf_decoder._decoder.layers.{i}.self_attention.o_proj.weight` | (1024, 1024) | BF16 |
+| `transf_decoder._decoder.layers.{i}.self_attention.q_norm.weight` | (128) | BF16 |
+| `transf_decoder._decoder.layers.{i}.self_attention.k_norm.weight` | (128) | BF16 |
+| `transf_decoder._decoder.layers.{i}.cross_norm.weight` | (1024) | BF16 |
+| `transf_decoder._decoder.layers.{i}.cross_attention.q_proj.weight` | (1024, 1024) | BF16 |
+| `transf_decoder._decoder.layers.{i}.cross_attention.k_proj.weight` | (1024, 1024) | BF16 |
+| `transf_decoder._decoder.layers.{i}.cross_attention.v_proj.weight` | (1024, 1024) | BF16 |
+| `transf_decoder._decoder.layers.{i}.cross_attention.o_proj.weight` | (1024, 1024) | BF16 |
+| `transf_decoder._decoder.layers.{i}.cross_attention.q_norm.weight` | (128) | BF16 |
+| `transf_decoder._decoder.layers.{i}.cross_attention.k_norm.weight` | (128) | BF16 |
+| `transf_decoder._decoder.layers.{i}.ffn_norm.weight` | (1024) | BF16 |
+| `transf_decoder._decoder.layers.{i}.ffn.gate_proj.weight` | (3072, 1024) | BF16 |
+| `transf_decoder._decoder.layers.{i}.ffn.up_proj.weight` | (3072, 1024) | BF16 |
+| `transf_decoder._decoder.layers.{i}.ffn.down_proj.weight` | (1024, 3072) | BF16 |
+| `transf_decoder._decoder.final_norm.weight` | (1024) | BF16 |
+
+### Alignment head tensors
+
+These tensors serve word timestamps only and are not used for transcription.
+They are listed so that a converter can account for every tensor.
+Block index `b` runs over 0 to 3 (one block per entry of `word_boundary_dilations = [1, 2, 4, 8]`).
+
+| Tensor name | Shape | dtype |
+| --- | --- | --- |
+| `aux_ctc.heads.8.net.1.weight` / `.bias` (word-timestamp CTC head on encoder block 8) | (14965, 768, 1) / (14965) | BF16 |
+| `aux_ctc.boundary_head.enc_proj.weight` / `.bias` | (256, 768) / (256) | BF16 |
+| `aux_ctc.boundary_head.sub` | (8, 256) | BF16 |
+| `aux_ctc.boundary_head.mel_proj.weight` / `.bias` | (256, 128, 5) / (256) | BF16 |
+| `aux_ctc.boundary_head.blocks.{b}.norm.weight` / `.bias` | (256) / (256) | BF16 |
+| `aux_ctc.boundary_head.blocks.{b}.conv.weight` / `.bias` | (256, 256, 5) / (256) | BF16 |
+| `aux_ctc.boundary_head.blocks.{b}.pw.weight` / `.bias` | (256, 256, 1) / (256) | BF16 |
+| `aux_ctc.boundary_head.out.weight` / `.bias` | (2, 256, 1) / (2) | BF16 |
+
+### Other tensors in `model.safetensors`
+
+| Tensor name | Shape | dtype | Use |
+| --- | --- | --- | --- |
+| `preprocessor.featurizer.fb` | (1, 128, 257) | BF16 | Ignored by transformers (see [Mel filter bank](#mel-filter-bank)) |
+| `preprocessor.featurizer.window` | (400) | BF16 | Ignored by transformers |
+
+### Name mapping to transformers
+
+The checkpoint uses NeMo-style names; `conversion_mapping.py` renames them on load.
+The Rust port keeps the checkpoint names (agreement A22); the mapping is listed to ease reading the transformers code.
+
+| Checkpoint | transformers |
+| --- | --- |
+| `encoder.pre_encode.conv.` / `encoder.pre_encode.out.` | `encoder.subsampler.layers.` / `encoder.subsampler.linear.` |
+| `encoder.final_norm.` | `encoder.out_norm.` |
+| `self_attn.linear_q` / `linear_k` / `linear_v` / `linear_out` | `self_attn.q_proj` / `k_proj` / `v_proj` / `o_proj` |
+| `conv.batch_norm` | `conv.norm` |
+| `transf_decoder._decoder.embedding.token_embedding` | `decoder.embed_tokens` |
+| `transf_decoder._decoder.encoder_bridge` | `multi_modal_projector.linear` |
+| `transf_decoder._decoder.final_norm` | `decoder.norm` |
+| `layers.{i}.self_norm` / `self_attention` | `layers.{i}.input_layernorm` / `self_attn` |
+| `layers.{i}.cross_norm` / `cross_attention` | `layers.{i}.post_attention_layernorm` / `encoder_attn` |
+| `layers.{i}.ffn_norm` / `ffn` | `layers.{i}.final_layernorm` / `mlp` |
+
+The weights are only renamed: the mapping has no reshaping, splitting or scaling for this model.
+
+## Components that this model does not have
+
+Components that a reader may expect from related ASR models (Parakeet, Canary, Whisper) and that are absent in Nano, with the evidence.
+
+| Component | Evidence |
+| --- | --- |
+| Relative positional attention (`linear_pos`, `pos_bias_u`, `pos_bias_v`) | No such tensors in the header; the encoder attention applies rotary embeddings (`CohereAsrV2EncoderAttention`, `CohereAsrV2EncoderRotaryEmbedding`); `_init_weights` comments that the relative-position attention of Parakeet "does not" exist here |
+| Learned or sinusoidal absolute position embeddings in the decoder | No position tensor in the header; the decoder uses `CohereAsrV2RotaryEmbedding` |
+| Biases on the q, k, v projections (encoder and decoder), on all decoder projections | `attention_bias: false`, `mlp_bias: false` (decoder) in `config.json`; only the encoder `linear_out` and the encoder feed-forward and convolution layers have bias tensors |
+| LayerNorm | Every normalization is a weight-only RMSNorm (`CohereAsrV2RMSNorm`), apart from the BatchNorm1d in the convolution module and the GroupNorm in the boundary head |
+| Per-block output norm in the encoder | A block has exactly four norms (`norm_feed_forward1`, `norm_self_att`, `norm_conv`, `norm_feed_forward2`); `CohereAsrV2EncoderBlock` is documented as "without a per-block output norm" |
+| Grouped-query attention in the encoder | `CohereAsrV2EncoderConfig.__post_init__` sets `num_key_value_heads = num_attention_heads`; `k_proj` and `v_proj` are (768, 768) |
+| Cross-attention grouping in the decoder | `CohereAsrV2CrossAttention.num_key_value_groups = 1`; `k_proj` and `v_proj` are (1024, 1024) |
+| Sliding-window attention | `CohereAsrV2Attention.sliding_window` is `None` because the config has no `layer_types` |
+| Separate output projection (`lm_head`) | `tie_word_embeddings: true`; no output projection tensor in the header |
+| Scaling of the token embedding | `embed_tokens` is a plain `nn.Embedding` and the decoder uses its output directly |
+| Residual-stream scaling by 64 | The metadata key `residual_stream_scale` is not read anywhere in the transformers implementation, and the tensor mapping applies no scale |
+| Logits processors in generation | `generation_config.json` has no suppress, forced or sampling settings |
+| Separate language-identification head | No such tensors; with `<\|unklang\|>` the decoder itself chooses the transcript language, and transformers does not output the detected language (processor docstring: "under which the model doesn't output the language it detected") |
+
+## Alignment heads
+
+`alignment_head_config` in `config.json` configures two extra heads on the encoder: a word-timestamp CTC head reading the output of encoder block 8 (vocabulary of 14965 classes plus blank, 80 ms frames) and a word-boundary head with four dilated residual blocks reading block 18 and the log-mel features (10 ms resolution).
+They are used by `CohereAsrV2Processor.align_word_timestamps` and have no effect on the transcript.
+They are outside the scope of the first release and their tensors are listed above only for completeness.
+
+## Facts to carry into later work
+
+- The checkpoint contains 24 `num_batches_tracked` tensors of dtype int64; inference does not use them, and the converter skips them (see [GGUF file format](#gguf-file-format)).
+- `preprocessor.featurizer.*` and `aux_ctc.*` are not needed for transcription; the converter still writes them as f32.
+- The encoder tensor has up to one more frame than the valid length; any implementation must pass the valid length `ceil(T / 8)` (with `T = L // 160`) to attention and to the convolution module, or compute only over valid frames.
+- Dither noise is part of the official features.
+  Whether a production implementation reproduces it is decided in the M1 plan; the reference data stores the seed and the noise.
+
+## GGUF file format
+
+`speech convert <model directory> -o <output.gguf>` converts the official files into one GGUF file that holds the weights, the configuration and the tokenizer.
+The layout is specific to this project and is not compatible with other GGUF consumers.
+The converter reads `model.safetensors`, `config.json`, `processor_config.json`, `generation_config.json` and `tokenizer.json`.
+`fp8_scales.safetensors` and `alignment_tokenizer/` are not read, because they are not used for transcription.
+
+### Tensors
+
+- Tensor names are the names in the official `model.safetensors`, unchanged (see [Tensor inventory](#tensor-inventory)).
+- Every floating-point tensor is written as f32, including `aux_ctc.*` and `preprocessor.featurizer.*`.
+- Exclusion rule: tensors whose name ends in `num_batches_tracked` and whose dtype is int64 are not written.
+  A tensor with that name and another dtype follows the other rules: a floating-point one is written as f32, and any other one stops the conversion.
+  They are int64 scalars that inference does not use; Nano has 24 of them, so the GGUF has the number of safetensors tensors minus 24 (915 of 939).
+- Any other tensor whose dtype is not floating point stops the conversion with an error that names the tensor and its dtype.
+- A floating-point rank-0 (scalar) tensor is written with shape `[1]`, because GGUF cannot hold rank-0 tensors.
+  Nano has no such tensor.
+
+### Metadata keys
+
+| Key | Type | Value |
+| --- | --- | --- |
+| `general.architecture` | string | `cohere_asr_v2` |
+| `speech.model_type` | string | `cohere-transcribe2` |
+| `speech.format_version` | u32 | Version of this layout, currently `1`; it changes when the layout changes (for example when quantized weights are added) |
+| `speech.precision` | string | Precision of the weights: `f32` |
+| `speech.cohere_transcribe2.config_json` | string | Content of `config.json`, as is |
+| `speech.cohere_transcribe2.processor_config_json` | string | Content of `processor_config.json`, as is |
+| `speech.cohere_transcribe2.generation_config_json` | string | Content of `generation_config.json`, as is |
+| `speech.cohere_transcribe2.tokenizer_json` | string | Content of `tokenizer.json`, as is |
