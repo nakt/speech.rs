@@ -1,7 +1,8 @@
 //! Agreement of the q8 (Q8_0) GGUF with the official implementation.
 //!
 //! (a) The token ids of every chunk of the six reference audios must equal the official ids.
-//! This is judged on aarch64 only; other architectures report mismatches without failing.
+//! This is judged strictly on macOS aarch64 only; other platforms tolerate mismatches at
+//! near-tie steps (official top-two logit gap below 0.01) and fail on any other mismatch.
 //! (b) The character error rate of the q8 transcripts of the 56 FLEURS outputs (28 clips, two
 //! modes) against the official texts must be at most 0.25%. The same 56 outputs are also
 //! transcribed from the f32 GGUF and reported (not judged).
@@ -30,6 +31,9 @@ const REFERENCE_AUDIOS: [&str; 6] = [
     "en_verbatim_long",
 ];
 const MAX_CER: f64 = 0.0025;
+/// Outside macOS aarch64, a token mismatch is tolerated only at a step whose official top-two
+/// logit gap is below this value.
+const NEAR_TIE_GAP: f32 = 0.01;
 
 /// A model built from a GGUF file, with everything needed to transcribe one chunk.
 struct Pipeline {
@@ -159,7 +163,7 @@ fn q8_token_ids_match_the_official_ids_on_all_reference_chunks() {
                 expected.len()
             );
             println!("q8 {message}");
-            failures.push(message);
+            failures.push((message, gap));
         }
     }
     println!(
@@ -167,17 +171,28 @@ fn q8_token_ids_match_the_official_ids_on_all_reference_chunks() {
         started.elapsed()
     );
     assert_eq!(compared, 10);
-    // The exact-match criterion was measured on aarch64 only. On x86, candle may quantize the
-    // inputs in 256-element blocks, and the closest step (zh_verbatim_over35 chunk 0, step 41)
-    // can flip; the x86 criterion is decided later, so other architectures only report.
-    if cfg!(target_arch = "aarch64") {
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-    } else if !failures.is_empty() {
+    // The exact-match criterion was measured on macOS aarch64 only. Elsewhere the dither
+    // (platform libm) or candle's 256-element input blocks on x86 can flip the closest step
+    // (zh_verbatim_over35 chunk 0, step 41, official gap 0.0018). Until those criteria are
+    // decided, other platforms tolerate only mismatches at steps whose official top-two gap is
+    // below `NEAR_TIE_GAP`, and still fail on any other mismatch.
+    let judged: Vec<&String> = if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        failures.iter().map(|(m, _)| m).collect()
+    } else {
+        failures
+            .iter()
+            .filter(|(_, gap)| !gap.is_some_and(|g| g < NEAR_TIE_GAP))
+            .map(|(m, _)| m)
+            .collect()
+    };
+    if judged.len() < failures.len() {
         println!(
-            "q8 reference chunks: {} mismatch(es) reported but not judged on this architecture",
-            failures.len()
+            "q8 reference chunks: {} near-tie mismatch(es) reported but not judged on this platform",
+            failures.len() - judged.len()
         );
     }
+    let judged: Vec<&str> = judged.into_iter().map(String::as_str).collect();
+    assert!(judged.is_empty(), "{}", judged.join("\n"));
 }
 
 /// Edit distance over Unicode scalar values.
