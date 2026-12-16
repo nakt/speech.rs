@@ -14,8 +14,20 @@ The Rust implementation is compared against these values one stage at a time.
 ## Run
 
 ```bash
-uv run --project tools/reference python tools/reference/dump_reference.py
+uv run --project tools/reference --python 3.12 python tools/reference/dump_reference.py
 ```
+
+Python 3.12 is used because the table of letters (`crates/speech-core/src/unicode_letters.rs`) is generated from `unicodedata` of Unicode 15.0.
+The script stops with a non-zero exit code, before writing the table, when `unicodedata.unidata_version` is not `15.0.0`.
+
+To write only the data that needs no model weights, add `--cases-only`:
+
+```bash
+uv run --project tools/reference --python 3.12 python tools/reference/dump_reference.py --cases-only
+```
+
+This loads only the tokenizer and the processor settings (not the model weights), and writes only `split_cases.json`, `audio/split_cases.wav` and `join_cases.json` in `fixtures/cohere-transcribe2/` and `crates/speech-core/src/unicode_letters.rs`.
+The audios, the mel features, `dither_check.json` and the large reference data are not written.
 
 The script downloads the model at the revision `5c711e69110b7a9759876fe2e1ad4d831ab7bdc8` (`CohereLabs/cohere-transcribe-2.0-nano`) if it is not present yet, and the test clips from the model repository.
 

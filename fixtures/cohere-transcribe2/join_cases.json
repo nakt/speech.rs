@@ -1,0 +1,274 @@
+{
+  "cases": [
+    {
+      "language": "ja",
+      "method": "decode",
+      "name": "decode_ja",
+      "text": "こんにちは、世界。今日はいい天気です。よろしくお願いします。",
+      "texts": [
+        " こんにちは、世界。",
+        " 今日はいい天気です。",
+        " よろしくお願いします。"
+      ]
+    },
+    {
+      "language": "zh",
+      "method": "decode",
+      "name": "decode_zh",
+      "text": "你好,世界。今天天气很好。",
+      "texts": [
+        " 你好,世界。",
+        " 今天天气很好。"
+      ]
+    },
+    {
+      "language": "en",
+      "method": "decode",
+      "name": "decode_en",
+      "text": "Hello world. This is a test. Third chunk.",
+      "texts": [
+        " Hello world.",
+        " This is a test.",
+        " Third chunk."
+      ]
+    },
+    {
+      "language": "ko",
+      "method": "decode",
+      "name": "decode_ko",
+      "text": "안녕하세요 여러분. 오늘은 날씨가 좋습니다.",
+      "texts": [
+        " 안녕하세요 여러분.",
+        " 오늘은 날씨가 좋습니다."
+      ]
+    },
+    {
+      "language": "ja",
+      "method": "decode",
+      "name": "decode_ja_empty_chunk",
+      "text": "こんにちはさようなら",
+      "texts": [
+        " こんにちは",
+        "",
+        " さようなら"
+      ]
+    },
+    {
+      "language": "en",
+      "method": "decode",
+      "name": "decode_en_empty_chunk",
+      "text": "Hello. World.",
+      "texts": [
+        " Hello.",
+        "",
+        " World."
+      ]
+    },
+    {
+      "language": "en",
+      "method": "decode",
+      "name": "decode_en_one_chunk",
+      "text": "Only one chunk.",
+      "texts": [
+        " Only one chunk."
+      ]
+    },
+    {
+      "language": null,
+      "method": "decode",
+      "name": "decode_none_kana",
+      "text": "こんにちは世界ありがとう hello",
+      "texts": [
+        " こんにちは世界",
+        " ありがとう hello"
+      ]
+    },
+    {
+      "language": null,
+      "method": "decode",
+      "name": "decode_none_latin",
+      "text": "Hello there. How are you?",
+      "texts": [
+        " Hello there.",
+        " How are you?"
+      ]
+    },
+    {
+      "language": null,
+      "method": "decode",
+      "name": "decode_none_empty_chunk",
+      "text": "今日は晴れです",
+      "texts": [
+        " 今日は",
+        "",
+        " 晴れです"
+      ]
+    },
+    {
+      "language": null,
+      "method": "decode",
+      "name": "decode_none_all_empty",
+      "text": "",
+      "texts": [
+        "",
+        ""
+      ]
+    },
+    {
+      "language": null,
+      "method": "helpers",
+      "name": "helpers_half_and_half",
+      "text": "漢字かな abcd",
+      "texts": [
+        "漢字かな",
+        "abcd"
+      ]
+    },
+    {
+      "language": null,
+      "method": "helpers",
+      "name": "helpers_no_letters",
+      "text": "123 !?#",
+      "texts": [
+        "123",
+        "!?#"
+      ]
+    },
+    {
+      "language": null,
+      "method": "helpers",
+      "name": "helpers_hangul",
+      "text": "안녕하세요 여러분",
+      "texts": [
+        "안녕하세요",
+        "여러분"
+      ]
+    },
+    {
+      "language": null,
+      "method": "helpers",
+      "name": "helpers_prolonged_sound_mark_is_letter",
+      "text": "ーーーab",
+      "texts": [
+        "ーーー",
+        "ab"
+      ]
+    },
+    {
+      "language": null,
+      "method": "helpers",
+      "name": "helpers_middle_dot_is_not_letter",
+      "text": "ー・・・ ab",
+      "texts": [
+        "ー・・・",
+        "ab"
+      ]
+    },
+    {
+      "language": null,
+      "method": "helpers",
+      "name": "helpers_halfwidth_katakana",
+      "text": "ｱｲｳｴｵab",
+      "texts": [
+        "ｱｲｳｴｵ",
+        "ab"
+      ]
+    },
+    {
+      "language": null,
+      "method": "helpers",
+      "name": "helpers_supplementary_plane_han",
+      "text": "𠀀𠀁𠀂ab",
+      "texts": [
+        "𠀀𠀁𠀂",
+        "ab"
+      ]
+    },
+    {
+      "language": null,
+      "method": "helpers",
+      "name": "helpers_arabic_marks_are_not_letters",
+      "text": "漢字َََ",
+      "texts": [
+        "漢字",
+        "َََ"
+      ]
+    },
+    {
+      "language": null,
+      "method": "helpers",
+      "name": "helpers_all_empty",
+      "text": "",
+      "texts": [
+        "",
+        "  ",
+        "　"
+      ]
+    },
+    {
+      "language": null,
+      "method": "helpers",
+      "name": "helpers_whitespace_edges_none",
+      "text": "漢字かなabc",
+      "texts": [
+        "\u001c\u001d漢字\u001e\u001f",
+        "　かな ",
+        "  abc "
+      ]
+    },
+    {
+      "language": "ja",
+      "method": "helpers",
+      "name": "helpers_whitespace_edges_ja",
+      "text": "漢字かなabc",
+      "texts": [
+        "\u001c\u001d漢字\u001e\u001f",
+        "　かな ",
+        "  abc "
+      ]
+    },
+    {
+      "language": "en",
+      "method": "helpers",
+      "name": "helpers_whitespace_edges_en",
+      "text": "漢字 かな abc",
+      "texts": [
+        "\u001c\u001d漢字\u001e\u001f",
+        "　かな ",
+        "  abc "
+      ]
+    },
+    {
+      "language": "en",
+      "method": "helpers",
+      "name": "helpers_control_only_chunk_en",
+      "text": "abc def",
+      "texts": [
+        "abc",
+        "\u001c",
+        "def"
+      ]
+    },
+    {
+      "language": "ja",
+      "method": "helpers",
+      "name": "helpers_empty_middle_ja",
+      "text": "abcdef",
+      "texts": [
+        "abc",
+        "",
+        "def"
+      ]
+    },
+    {
+      "language": "en",
+      "method": "helpers",
+      "name": "helpers_one_chunk_with_spaces",
+      "text": "only",
+      "texts": [
+        "  only  "
+      ]
+    }
+  ],
+  "transformers_commit": "c354f11433419623ffe961c10ff62c0293430883"
+}

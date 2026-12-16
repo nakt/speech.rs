@@ -55,6 +55,32 @@ For each audio `<name>`:
   The last row is zero, as in the official output.
   The dither of the official implementation is applied.
 
+`split_cases.json` and `audio/split_cases.wav` are the cases for the energy-based splitting of long audio.
+They need no weights.
+`audio/split_cases.wav` is the concatenation of synthetic 16 kHz mono 16 bit waveforms (random signs with a controlled amplitude, seeded in the script), one per case.
+In `split_cases.json`, each entry of `cases` has:
+
+- `name`;
+- `start_sample` and `num_samples`: the position of the waveform of the case in the wav;
+- the four settings `sampling_rate`, `max_audio_clip_s`, `overlap_chunk_second` and `min_energy_window_samples`;
+- `spans`: the chunks as `[start, end]` pairs (end exclusive) in samples of the waveform of the case.
+
+The spans are made by the official `CohereAsrFeatureExtractor._split_audio_chunks_energy` and `_find_split_point_energy` with the settings of the case, on the waveform divided by 32768 as float32.
+An audio of at most `max(0, max_audio_clip_s - overlap_chunk_second)` seconds is one chunk without calling the splitting function, as in the official `__call__`.
+The script checks, in float64, that the quietest window is the one the official code chose, and that wherever the energy decides the split (not the midpoint rule, not a tie at 0) the smallest and the second smallest mean squares differ by 1e-3 or more in relative terms.
+The cases cover 3 or more chunks, several windows with the energy 0, a search range not longer than the window (midpoint), an overlap equal to or larger than the chunk length, an overlap of 0 and a negative overlap, lengths of exactly and 1 sample over the chunk size and the early-path threshold, a quiet last window that the official code does not examine, and sizes that Python `round` rounds to even (4062.5 to 4062 and 4187.5 to 4188).
+The seconds are short binary fractions (0.5, 0.25, 0.0625 and so on) so that they are exact in a JSON round trip.
+
+`join_cases.json` holds the cases for joining the texts of the chunks.
+Each entry of `cases` has `name`, `method`, `language` (`null` for no language), `texts` (the texts of the chunks, not stripped) and `text` (the official result).
+
+- `method` is `decode`: the token rows are the official prompt (`apply_transcription_request(..., language=...)`, `<|unklang|>` for `null`), the tokens of the text and `<|endoftext|>`; `text` is the output of `processor.decode(..., skip_special_tokens=True, audio_chunk_index=...)`, and `texts` are the same rows decoded one by one with `tokenizer.decode(..., skip_special_tokens=True)` (so a text can differ from the text that was encoded).
+- `method` is `helpers`: the texts are stripped with `str.strip()`, then the official `_reassemble_chunk_texts` (separators `" "` and `""`) and `_is_chinese_or_japanese_script` are called directly, and the result is chosen by the last expression of `decode`.
+  These cases cover the edges of the rule for no language (half and half, no letters, Hangul, `ー` as a letter, `・` not a letter, halfwidth katakana, Han of the supplementary plane, Arabic vowel marks that are not letters) and white spaces (U+001C to U+001F, U+3000, U+00A0).
+
+`crates/speech-core/src/unicode_letters.rs` (outside this directory) is written by the same script: the ranges of code points whose `unicodedata.category` starts with `L`, from Unicode 15.0.
+The two json files and the wav can be regenerated without weights by `--cases-only` (see `tools/reference/README.md`).
+
 `frontend_reference.safetensors` holds small data for testing the mel front end without weights or large data.
 All tensors are float32.
 
@@ -105,4 +131,4 @@ The leading batch dimension of size 1 is removed.
 
 ## Size
 
-The files in the repository total about 9.7 MB, within the 20 MB budget.
+The files in the repository total about 10.3 MB (`du -sk fixtures` gives 10540 KB, including the 572 KB of `audio/split_cases.wav`), within the 20 MB budget.
