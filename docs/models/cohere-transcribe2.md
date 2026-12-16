@@ -680,6 +680,24 @@ They are outside the scope of the first release and their tensors are listed abo
 - The decoding of mp3 and m4a and the resampling in `speech-cli` have no official reference, so they are checked only for working behavior, not for equality with the official values.
   The check is that the converted audio is 16 kHz mono, its length is within 50 ms of the original (the m4a fixture is 448 samples, 28 ms, longer because symphonia 0.6 does not apply gapless information for isomp4), and its normalized cross-correlation with the original 16 kHz audio is at least 0.9 (measured: mp3 0.9995, m4a 0.9913, 22.05 kHz stereo wav 0.9995).
   Transcribing these inputs with the real weights gave the same text as the official one on macOS, but that is not an acceptance criterion.
+- q8 (`--precision q8`, `Q8_0` weights for the linear layers and the token embedding) is accepted on macOS (aarch64) by two checks in `tests/q8.rs` (the numbers below come from `SPEECH_RS_REQUIRE_DATA=1 cargo test --release -p speech-cohere-transcribe2 --test q8 -- --nocapture`; debug gave the same values):
+  - (a) For the six reference audios (10 segments), the token id sequences of the Rust mel, the q8 encoder and the q8 greedy decoder equal the official `generated_ids` exactly.
+  - (b) For the 56 FLEURS transcriptions (28 audios in `tests/samples.json` of the model repository, verbatim and clean, each with its language), the character error rate of q8 against the official text is at most 0.25 %.
+    The rate is the sum of the edit distances over the Unicode scalar values (trimmed text) divided by the number of official characters.
+    Measured: q8 0.0294 % (3 of 10194 characters), 54 of 56 equal to the official text; f32 0.0000 %, 56 of 56 equal.
+    The two differences are `fr_fr-1735__row_000425` verbatim (`émigrant` became `immigrant`, 2 characters) and `cmn_hans_cn-1759__row_000709` clean (`,` became `。`, 1 character).
+  - Basis of the 0.25 % limit: simulating the same `Q8_0` range with the official implementation gave all 10 segments equal and a character error rate of 0.020 % (2 characters) against the official f32 texts; quantizing the 1x1 convolutions as well gives 0.049 %, so they stay f32.
+    The limit is about five times the latter, because with only a few edited characters a smaller margin could be exceeded by a difference in rounding order alone.
+  - Conversion of Nano to q8 took about 1.3 s with a maximum of about 250 MB of memory.
+  - Speed is not measured here; it is measured in the second half of M5.
+- Step 41 of segment 0 of `zh_verbatim_over35` has a difference of only 0.0018 between the official first and second logits.
+  With q8 the result can flip depending on how the rounding comes out: a one-ulp difference in the dither changes the q8 encoder output by 3 to 5 % (relative) through the rounding of the inputs of the `Q8_0` products, which is as large as the difference between q8 and f32.
+  Before the dither fix below, this step was wrong in the release build.
+  A simulation that quantizes the inputs in blocks of 256 (the path of x86 CPUs with VNNI, where candle uses 256-element blocks when k is a multiple of 256) was also wrong at this step, and its FLEURS rate was 0.079 %.
+- The pass of (a) is a result of this environment (macOS aarch64).
+  Whether (a) stays as it is (alternatives: feed the official mel to (a), or allow a flip at such a narrow step) is decided together with the x86 criterion with the user in the second half of M5.
+- The dither noise (`torch_randn`) changed by one ulp with the build profile, because an optimized build merges `cos` and `sin` into one `sincos` call.
+  The two calls are now kept apart with `black_box`, so the noise no longer depends on the build profile (commit 7e76f5a).
 
 ## GGUF file format
 
@@ -691,7 +709,21 @@ The converter reads `model.safetensors`, `config.json`, `processor_config.json`,
 ### Tensors
 
 - Tensor names are the names in the official `model.safetensors`, unchanged (see [Tensor inventory](#tensor-inventory)).
-- Every floating-point tensor is written as f32, including `aux_ctc.*` and `preprocessor.featurizer.*`.
+- With `--precision f32` (the default), every floating-point tensor is written as f32, including `aux_ctc.*` and `preprocessor.featurizer.*`.
+- With `--precision q8`, the tensors listed below are written as GGML `Q8_0` (blocks of 32 values, each with one f16 scale and 32 int8 values) and every other floating-point tensor is written as f32.
+  The converter decides this in one place, by tensor name.
+  The `Q8_0` tensors are the 2-dimensional weights of the linear layers of the encoder and the decoder, and the token embedding (shared with the output projection):
+  - the last 4096 to 768 projection of the subsampler, the FFN and attention weights of every conformer block, and the encoder bridge;
+  - the self-attention, cross-attention and FFN weights of the decoder;
+  - `transf_decoder._decoder.embedding.token_embedding.weight`.
+- These tensors stay f32 in a q8 file: all convolution weights (the 1x1 and depthwise convolutions of the conformer blocks and the subsampler convolutions), norms, biases, BatchNorm values, `aux_ctc.*` and `preprocessor.featurizer.*`.
+  Nano's q8 file has 287 `Q8_0` tensors and 628 f32 tensors and is 653,186,144 bytes (about 0.65 GB; the f32 file is 1,825,969,248 bytes).
+  The largest tensors left in f32 are the 1x1 convolutions of the conformer blocks (about 170 MB) and `aux_ctc.*` (about 50 MB).
+- A `Q8_0` tensor whose last dimension is not a multiple of 32 stops the conversion with an error that names the tensor and its shape; it is never written as f32 instead.
+- The quantization converts the safetensors values to f32 and then uses candle's `QTensor::quantize`.
+  candle uses different implementations on aarch64 (NEON) and on other CPUs (scalar), so for a value whose scaled quotient has a fraction of exactly 0.5 the bytes of the file may differ between operating systems and CPUs.
+- Reading accepts two tensor types, F32 and `Q8_0`; any other type is an error.
+  The reader keeps a `Q8_0` tensor quantized and uses it for matrix products (candle's `QMatMul`); `GgufModel::tensor` returns it dequantized to f32.
 - Exclusion rule: tensors whose name ends in `num_batches_tracked` and whose dtype is int64 are not written.
   A tensor with that name and another dtype follows the other rules: a floating-point one is written as f32, and any other one stops the conversion.
   They are int64 scalars that inference does not use; Nano has 24 of them, so the GGUF has the number of safetensors tensors minus 24 (915 of 939).
@@ -715,8 +747,8 @@ The converter reads `model.safetensors`, `config.json`, `processor_config.json`,
 | --- | --- | --- |
 | `general.architecture` | string | `cohere_asr_v2` |
 | `speech.model_type` | string | `cohere-transcribe2` |
-| `speech.format_version` | u32 | Version of this layout, currently `1`; it changes when the layout changes (for example when quantized weights are added) |
-| `speech.precision` | string | Precision of the weights: `f32` |
+| `speech.format_version` | u32 | Version of this layout, currently `1`; it changes when the layout changes incompatibly. Adding `Q8_0` tensors did not change it, because a version 1 reader dequantizes every tensor to f32 and can read a q8 file |
+| `speech.precision` | string | Precision of the weights: `f32` or `q8_0` (a q8 file still holds some f32 tensors, see [Tensors](#tensors)) |
 | `speech.cohere_transcribe2.config_json` | string | Content of `config.json`, as is |
 | `speech.cohere_transcribe2.processor_config_json` | string | Content of `processor_config.json`, as is |
 | `speech.cohere_transcribe2.generation_config_json` | string | Content of `generation_config.json`, as is |
