@@ -22,9 +22,22 @@ All files are 16 kHz, mono, 16 bit wav files in `audio/`.
 | `ja_verbatim_short.wav` | `ja` | verbatim | `ja_jp-1744__row_000641.wav` | 1 |
 | `en_clean_short.wav` | `en` | clean | `en_us-1671__row_000110.wav` | 1 |
 | `ja_verbatim_long.wav` | `ja` | verbatim | `ja_jp-1961__row_000592.wav`, then `ja_jp-1744__row_000641.wav` twice | 2 |
+| `es_clean_unsplit.wav` | `es` | clean | `es_419-1664__row_000265.wav`, then `es_419-1729__row_000047.wav` | 1 |
+| `zh_verbatim_over35.wav` | `zh` | verbatim | `cmn_hans_cn-1759__row_000709.wav`, then `cmn_hans_cn-1972__row_000562.wav` | 2 |
+| `en_verbatim_long.wav` | `en` | verbatim | `en_us-1852__row_000300.wav`, `en_us-1671__row_000110.wav`, then the same two clips again | 3 |
 
 `ja_verbatim_long.wav` is longer than 35 s, so the official processor splits it.
 The clip `ja_jp-1744__row_000641.wav` is repeated because there are only two Japanese clips.
+
+The other three audios check the splitting and the joining of chunk texts:
+
+- `es_clean_unsplit.wav` is 559680 samples (34.98 s): longer than 30 s but not longer than 35 s, so it is not split.
+- `zh_verbatim_over35.wav` is 560320 samples (35.02 s): 320 samples over 35 s, so it is split into 2 chunks.
+  It is also a language other than Japanese whose chunk texts are joined without spaces.
+- `en_verbatim_long.wav` is 1142400 samples (71.4 s) and is split into 3 chunks.
+  The clips are repeated because of the length needed.
+
+For these three audios, `text` and `batch_path_text` are equal.
 
 The clips are FLEURS test utterances that the model repository ships under `tests/audio/`.
 The model repository is licensed under Apache-2.0, and FLEURS is distributed under CC BY 4.0 (Google, "FLEURS: Few-shot Learning Evaluation of Universal Representations of Speech").
@@ -37,6 +50,7 @@ For each audio `<name>`:
 - `<name>.json`: the audio entry, the chunk spans (`start_sample`, `end_sample`, end exclusive, in samples of the audio), the dither seed of each chunk, the prompt token ids, the generated token ids (including the final `<|endoftext|>`), the text of each chunk and the final text.
   `batch_path_text` is the final text from the official batch path, in which all chunks are padded and decoded together; it is stored to show that it equals `text`.
 - `<name>.mel.safetensors`: the normalized mel features output by the official feature extractor, one tensor `chunk<c>.mel` per chunk.
+  This file does not exist for `es_clean_unsplit`, `zh_verbatim_over35` and `en_verbatim_long`; their mel features are in the large data (see below).
   The shape is (frames + 1, 128) and float32.
   The last row is zero, as in the official output.
   The dither of the official implementation is applied.
@@ -64,6 +78,7 @@ The leading batch dimension of size 1 is removed.
 
 | Key | Shape | Meaning |
 | --- | --- | --- |
+| `mel` | (frames + 1, 128) | The normalized mel features of the chunk, as in `<name>.mel.safetensors`; present only for the audios that have no `<name>.mel.safetensors` in the repository (`es_clean_unsplit`, `zh_verbatim_over35` and `en_verbatim_long`) |
 | `dither.seed` | (1) int64 | Seed given to `torch.Generator.manual_seed` |
 | `dither.noise` | (samples) | The tensor returned by `torch.randn` for the dither of the chunk, captured while the official feature extractor ran (the dither added to the audio is `1e-5 * noise`) |
 | `encoder.subsampler` | (frames, 768) | Output of the subsampling module |
@@ -90,4 +105,4 @@ The leading batch dimension of size 1 is removed.
 
 ## Size
 
-The files in the repository total about 5.5 MB, within the 20 MB budget.
+The files in the repository total about 9.7 MB, within the 20 MB budget.

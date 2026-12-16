@@ -9,6 +9,46 @@
     },
     "seed": 160320
   },
+  "en_verbatim_long.chunk0": {
+    "noise_equals_manual_seed_length_randn": true,
+    "official_vs_emulated_mt19937": {
+      "bit_exact": false,
+      "fraction_equal": 0.6399712562561035,
+      "length": 556800,
+      "max_abs_diff": 2.0265579223632812e-06
+    },
+    "seed": 556800
+  },
+  "en_verbatim_long.chunk1": {
+    "noise_equals_manual_seed_length_randn": true,
+    "official_vs_emulated_mt19937": {
+      "bit_exact": false,
+      "fraction_equal": 0.6403161287307739,
+      "length": 550400,
+      "max_abs_diff": 2.0489096641540527e-06
+    },
+    "seed": 550400
+  },
+  "en_verbatim_long.chunk2": {
+    "noise_equals_manual_seed_length_randn": true,
+    "official_vs_emulated_mt19937": {
+      "bit_exact": false,
+      "fraction_equal": 0.6430397629737854,
+      "length": 35200,
+      "max_abs_diff": 1.6093254089355469e-06
+    },
+    "seed": 35200
+  },
+  "es_clean_unsplit.chunk0": {
+    "noise_equals_manual_seed_length_randn": true,
+    "official_vs_emulated_mt19937": {
+      "bit_exact": false,
+      "fraction_equal": 0.639386773109436,
+      "length": 559680,
+      "max_abs_diff": 2.3245811462402344e-06
+    },
+    "seed": 559680
+  },
   "ja_verbatim_long.chunk0": {
     "noise_equals_manual_seed_length_randn": true,
     "official_vs_emulated_mt19937": {
@@ -38,5 +78,25 @@
       "max_abs_diff": 1.9371509552001953e-06
     },
     "seed": 160320
+  },
+  "zh_verbatim_over35.chunk0": {
+    "noise_equals_manual_seed_length_randn": true,
+    "official_vs_emulated_mt19937": {
+      "bit_exact": false,
+      "fraction_equal": 0.6400906443595886,
+      "length": 529600,
+      "max_abs_diff": 1.9669532775878906e-06
+    },
+    "seed": 529600
+  },
+  "zh_verbatim_over35.chunk1": {
+    "noise_equals_manual_seed_length_randn": true,
+    "official_vs_emulated_mt19937": {
+      "bit_exact": false,
+      "fraction_equal": 0.6415690183639526,
+      "length": 30720,
+      "max_abs_diff": 1.6987323760986328e-06
+    },
+    "seed": 30720
   }
 }

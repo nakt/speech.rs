@@ -42,6 +42,8 @@ RANDN_LENGTHS = [16, 17, 31, 1000, 16001]
 # The list of audios.
 # `sources` are the files in `tests/audio/` of the model repository, concatenated in this order.
 # `language` is a language code and `mode` is `verbatim` or `clean`.
+# `mel_in_fixtures` (default True) is False for the audios whose mel features are not stored in
+# `fixtures/` (to keep it small); their mel goes to the large data as `chunk<c>.mel`.
 AUDIOS = [
     {
         "name": "ja_verbatim_short",
@@ -65,6 +67,35 @@ AUDIOS = [
             "ja_jp-1744__row_000641.wav",
             "ja_jp-1744__row_000641.wav",
         ],
+    },
+    {
+        # Longer than 30 s and at most 35 s, so that it is not split.
+        "name": "es_clean_unsplit",
+        "language": "es",
+        "mode": "clean",
+        "sources": ["es_419-1664__row_000265.wav", "es_419-1729__row_000047.wav"],
+        "mel_in_fixtures": False,
+    },
+    {
+        # 320 samples over 35 s, so that it is split into 2 chunks; Chinese is joined without spaces.
+        "name": "zh_verbatim_over35",
+        "language": "zh",
+        "mode": "verbatim",
+        "sources": ["cmn_hans_cn-1759__row_000709.wav", "cmn_hans_cn-1972__row_000562.wav"],
+        "mel_in_fixtures": False,
+    },
+    {
+        # 71.4 s, split into 3 chunks.
+        "name": "en_verbatim_long",
+        "language": "en",
+        "mode": "verbatim",
+        "sources": [
+            "en_us-1852__row_000300.wav",
+            "en_us-1671__row_000110.wav",
+            "en_us-1852__row_000300.wav",
+            "en_us-1671__row_000110.wav",
+        ],
+        "mel_in_fixtures": False,
     },
 ]
 
@@ -204,6 +235,31 @@ def dump_frontend_reference(extractor) -> None:
     save_file(tensors, str(FIXTURES_DIR / "frontend_reference.safetensors"))
 
 
+def save_big(tensors: dict[str, torch.Tensor], dest: Path) -> None:
+    """Write large reference data without touching an existing file.
+
+    The data is written to a temporary file in the same directory first.
+    - `dest` does not exist: the temporary file is moved to `dest` with `os.replace`.
+    - `dest` exists with the same bytes: `dest` is left as it is and the temporary file is removed.
+    - `dest` exists with different bytes: `dest` is left as it is, the temporary file is removed,
+      the file name is printed and the script stops with a non-zero exit code.
+    Other processes may be reading `dest`, so it is never overwritten.
+    """
+    tmp = dest.with_name(dest.name + ".tmp")
+    try:
+        save_file(tensors, str(tmp))
+        if not dest.exists():
+            os.replace(tmp, dest)
+            print(f"  wrote {dest.name}")
+        elif dest.read_bytes() == tmp.read_bytes():
+            print(f"  unchanged {dest.name}")
+        else:
+            print(f"ERROR: {dest} differs from the newly generated data; not replaced")
+            sys.exit(1)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def sort_json(obj) -> str:
     return json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
 
@@ -315,7 +371,10 @@ def main() -> None:
             }
 
             mel = inputs["input_features"][0].contiguous()
-            mel_tensors[pre + "mel"] = mel
+            if entry.get("mel_in_fixtures", True):
+                mel_tensors[pre + "mel"] = mel
+            else:
+                big_tensors[pre + "mel"] = mel
             big_tensors[pre + "dither.noise"] = noise.contiguous()
             big_tensors[pre + "dither.seed"] = torch.tensor([seed], dtype=torch.int64)
 
@@ -374,7 +433,8 @@ def main() -> None:
         if batch_text != text:
             print(f"  NOTE: batch path text differs: {batch_text}")
 
-        save_file(mel_tensors, str(FIXTURES_DIR / f"{name}.mel.safetensors"))
+        if mel_tensors:
+            save_file(mel_tensors, str(FIXTURES_DIR / f"{name}.mel.safetensors"))
         record = {
             "name": name,
             "audio_file": f"audio/{name}.wav",
@@ -390,7 +450,7 @@ def main() -> None:
             "transformers_commit": TRANSFORMERS_COMMIT,
         }
         (FIXTURES_DIR / f"{name}.json").write_text(sort_json(record), encoding="utf-8")
-        save_file(big_tensors, str(out_dir / f"{name}.safetensors"))
+        save_big(big_tensors, out_dir / f"{name}.safetensors")
 
     (FIXTURES_DIR / "dither_check.json").write_text(sort_json(dither_checks), encoding="utf-8")
     print(f"fixtures: {FIXTURES_DIR}")
