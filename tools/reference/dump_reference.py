@@ -163,9 +163,9 @@ def build_audio(entry: dict) -> np.ndarray:
             local_dir=data_dir() / "models" / "cohere-transcribe-2.0-nano" / MODEL_REVISION,
         )
         clips.append(read_wav(Path(src)))
-    samples = np.concatenate(clips)
-    write_wav(FIXTURES_DIR / "audio" / f"{entry['name']}.wav", samples)
-    return samples
+    # The wav is written by `main` after the large data is checked, so that a stop in `save_big`
+    # leaves the fixtures of the audio untouched.
+    return np.concatenate(clips)
 
 
 @contextlib.contextmanager
@@ -886,6 +886,10 @@ def main() -> None:
         if batch_text != text:
             print(f"  NOTE: batch path text differs: {batch_text}")
 
+        # Check the large data first: when it differs, `save_big` stops before any fixture of this
+        # audio is written, so the fixtures and the large data stay consistent.
+        save_big(big_tensors, out_dir / f"{name}.safetensors")
+        write_wav(FIXTURES_DIR / "audio" / f"{name}.wav", samples)
         if mel_tensors:
             save_file(mel_tensors, str(FIXTURES_DIR / f"{name}.mel.safetensors"))
         record = {
@@ -903,7 +907,6 @@ def main() -> None:
             "transformers_commit": TRANSFORMERS_COMMIT,
         }
         (FIXTURES_DIR / f"{name}.json").write_text(sort_json(record), encoding="utf-8")
-        save_big(big_tensors, out_dir / f"{name}.safetensors")
 
     (FIXTURES_DIR / "dither_check.json").write_text(sort_json(dither_checks), encoding="utf-8")
     print(f"fixtures: {FIXTURES_DIR}")
