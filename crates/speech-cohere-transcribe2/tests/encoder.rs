@@ -5,7 +5,8 @@ mod common;
 use std::sync::LazyLock;
 use std::time::Instant;
 
-use speech_cohere_transcribe2::encoder::{check_mel_input, encoder_frames};
+use candle_core::{DType, Device, Tensor};
+use speech_cohere_transcribe2::encoder::{check_mel_input, depthwise_conv1d, encoder_frames};
 use speech_cohere_transcribe2::{Encoder, EncoderError, GgufModel, MelConfig, configs_from_gguf};
 
 const AUDIOS: [&str; 3] = ["ja_verbatim_short", "en_clean_short", "ja_verbatim_long"];
@@ -173,4 +174,133 @@ fn subsampling_matches_the_official_output() {
         assert!(max <= MAX_TOLERANCE, "{audio} chunk{index}: max {max:e}");
     }
     println!("subsampling comparison took {:?}", started.elapsed());
+}
+
+/// Deterministic pseudo-random values in [-1, 1).
+fn pseudo_random(len: usize, seed: u64) -> Vec<f32> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        })
+        .collect()
+}
+
+#[test]
+fn depthwise_conv1d_matches_candle_grouped_conv1d() {
+    let (channels, kernel, padding) = (16, 9, 4);
+    for length in [1, 2, 7, 8, 9, 16, 17, 24, 25, 53, 64, 65, 104] {
+        let x = Tensor::from_vec(
+            pseudo_random(channels * length, length as u64),
+            (1, channels, length),
+            &Device::Cpu,
+        )
+        .unwrap();
+        let weight = Tensor::from_vec(
+            pseudo_random(channels * kernel, 1000 + length as u64),
+            (channels, 1, kernel),
+            &Device::Cpu,
+        )
+        .unwrap();
+        let expected = x.conv1d(&weight, padding, 1, 1, channels).unwrap();
+        let got = depthwise_conv1d(&x.squeeze(0).unwrap(), &weight, padding).unwrap();
+        assert_eq!(got.dims(), &[channels, length], "length {length}");
+        let diff = (got.unsqueeze(0).unwrap() - expected)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_dtype(DType::F64)
+            .unwrap()
+            .to_scalar::<f64>()
+            .unwrap();
+        assert!(diff <= 1e-5, "length {length}: max diff {diff:e}");
+    }
+}
+
+#[test]
+fn encoder_matches_the_official_output_in_every_layer() {
+    let Some(loaded) = LOADED.as_ref() else {
+        eprintln!("skipping: the converted GGUF is not available");
+        return;
+    };
+    let Some(large) = common::large_data_dir() else {
+        eprintln!("skipping: the large reference data is not available");
+        return;
+    };
+    let dir = common::fixtures_dir();
+    let n_mels = loaded.encoder.config().num_mel_bins;
+    let started = Instant::now();
+    let mut failures = Vec::new();
+    // (rel, max) maxima over the chunks, per tensor name.
+    let mut worst: std::collections::BTreeMap<String, (f64, f64)> = Default::default();
+    for chunk in chunks() {
+        let Chunk {
+            audio,
+            index,
+            valid_frames,
+        } = chunk;
+        let (mel, _) = common::read_f32_tensor(
+            &dir.join(format!("{audio}.mel.safetensors")),
+            &format!("chunk{index}.mel"),
+        );
+        let reference_file = large.join(format!("{audio}.safetensors"));
+        let (mask, _) = common::read_i32_tensor(
+            &reference_file,
+            &format!("chunk{index}.encoder.attention_mask"),
+        );
+        let expected_frames = encoder_frames(valid_frames, 8);
+        assert_eq!(
+            mask.iter().filter(|&&m| m == 1).count(),
+            expected_frames,
+            "{audio} chunk{index}: valid frames in the mask"
+        );
+        let trace = loaded
+            .encoder
+            .forward_trace(&mel, valid_frames, n_mels)
+            .unwrap();
+        let mut named: Vec<(String, &Tensor)> =
+            vec![("encoder.subsampler".to_string(), &trace.subsampler)];
+        for (i, layer) in trace.layers.iter().enumerate() {
+            named.push((format!("encoder.layers.{i}"), layer));
+        }
+        named.push(("encoder.out_norm".to_string(), &trace.out_norm));
+        named.push(("encoder_bridge".to_string(), &trace.bridge));
+        for (name, tensor) in named {
+            let (reference, ref_shape) =
+                common::read_f32_tensor(&reference_file, &format!("chunk{index}.{name}"));
+            let width = *ref_shape.last().unwrap();
+            assert_eq!(
+                tensor.dims(),
+                &[expected_frames, width],
+                "{audio} chunk{index} {name}"
+            );
+            let got = tensor.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let (rel, max) = errors(&got, &reference[..expected_frames * width]);
+            println!("{audio} chunk{index} {name}: rel {rel:e} max/ref_max {max:e}");
+            let entry = worst.entry(name.clone()).or_insert((0.0, 0.0));
+            entry.0 = entry.0.max(rel);
+            entry.1 = entry.1.max(max);
+            if !(rel <= REL_TOLERANCE && max <= MAX_TOLERANCE) {
+                failures.push(format!(
+                    "{audio} chunk{index} {name}: rel {rel:e} (limit {REL_TOLERANCE:e}), max/ref_max {max:e} (limit {MAX_TOLERANCE:e})"
+                ));
+            }
+        }
+    }
+    for (name, (rel, max)) in &worst {
+        println!("worst over chunks, {name}: rel {rel:e} max/ref_max {max:e}");
+    }
+    println!("encoder comparison took {:?}", started.elapsed());
+    assert!(
+        failures.is_empty(),
+        "over the tolerance:\n{}",
+        failures.join("\n")
+    );
 }
