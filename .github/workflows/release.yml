@@ -19,6 +19,9 @@ jobs:
       # The toolchain version comes from rust-toolchain.toml.
       - uses: Swatinem/rust-cache@v2
 
+      - name: Test
+        run: cargo test --workspace
+
       - name: Build release
         run: cargo build --release -p speech-cli
 
