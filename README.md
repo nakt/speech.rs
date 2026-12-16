@@ -29,7 +29,7 @@ Inspired by [speech.cpp](https://github.com/nyosegawa/speech.cpp), which runs sp
 | Path | Contents |
 | --- | --- |
 | `crates/speech-core` | Model-independent parts: reading of 16 kHz mono 16-bit wav files, splitting of long audio at the same samples as the official processor, and joining of per-chunk texts |
-| `crates/speech-cohere-transcribe2` | Cohere Transcribe 2: conversion to GGUF, reading of GGUF files, and mel feature computation |
+| `crates/speech-cohere-transcribe2` | Cohere Transcribe 2: conversion to GGUF, reading of GGUF files, mel feature computation, the decoder with greedy generation, and decoding of tokens to text |
 | `crates/speech-cli` | The `speech` command |
 | `docs/models/` | Specifications of the supported models |
 | `tools/reference/` | Script that dumps reference data from the official implementation |

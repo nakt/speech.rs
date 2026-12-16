@@ -29,6 +29,15 @@ uv run --project tools/reference --python 3.12 python tools/reference/dump_refer
 This loads only the tokenizer and the processor settings (not the model weights), and writes only `split_cases.json`, `audio/split_cases.wav` and `join_cases.json` in `fixtures/cohere-transcribe2/` and `crates/speech-core/src/unicode_letters.rs`.
 The audios, the mel features, `dither_check.json` and the large reference data are not written.
 
+To write only the tokenizer data (`fixtures/cohere-transcribe2/tokenizer.json` and `tokenizer_reference.json`), run:
+
+```bash
+uv run --project tools/reference python tools/reference/dump_reference.py --tokenizer-only
+```
+
+This mode does not load the model weights and does not rewrite the audio, the mel features or the large reference data outside the repository.
+The full run (without the option) also writes these two files.
+
 The script downloads the model at the revision `5c711e69110b7a9759876fe2e1ad4d831ab7bdc8` (`CohereLabs/cohere-transcribe-2.0-nano`) if it is not present yet, and the test clips from the model repository.
 
 Locations:

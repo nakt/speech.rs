@@ -96,6 +96,17 @@ Lengths below 16 use another procedure in PyTorch and are not covered.
 
 `dither_check.json` records the check of the dither procedure of `docs/models/cohere-transcribe2.md`, see below.
 
+`tokenizer.json` is a byte-for-byte copy of `tokenizer.json` in the model repository `CohereLabs/cohere-transcribe-2.0-nano` at the revision `5c711e69110b7a9759876fe2e1ad4d831ab7bdc8`.
+The model repository is licensed under Apache-2.0.
+It is used by CI to test the Rust tokenizer, which parses the same JSON string as the production path.
+
+`tokenizer_reference.json` holds small cases for testing token decoding without weights.
+Each entry of `cases` has `ids` (token ids), `tokens` (the token strings the ids were looked up from) and `text`, the result of `decode(ids, skip_special_tokens=True)` of the official tokenizer (`processor.tokenizer`), without `strip`.
+The cases cover valid, truncated and invalid UTF-8 byte tokens (`<0xNN>`), a special token between byte tokens, leading `▁` tokens and ordinary words.
+The list of cases is `TOKENIZER_CASES` in the script.
+
+`python tools/reference/dump_reference.py --tokenizer-only` writes only these two files.
+
 ## Large data outside the repository
 
 Large data is written to `${SPEECH_RS_DATA_DIR:-~/.cache/speech-rs}/reference/cohere-transcribe2/<model revision>-<first 12 characters of the transformers commit>/<name>.safetensors`.
@@ -131,4 +142,4 @@ The leading batch dimension of size 1 is removed.
 
 ## Size
 
-The files in the repository total about 10.3 MB (`du -sk fixtures` gives 10540 KB, including the 572 KB of `audio/split_cases.wav`), within the 20 MB budget.
+The files in the repository total about 12.0 MB (12320 KiB by `du -sk fixtures`, including the 572 KB of `audio/split_cases.wav`), within the 20 MB budget.

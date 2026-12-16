@@ -12,6 +12,9 @@ Usage: `uv run --project tools/reference --python 3.12 python tools/reference/du
 `--cases-only` writes only the data that needs no model weights (the split cases, the join cases and
 the table of letters) and leaves the audios, the mel features and the large data untouched.
 
+With `--tokenizer-only`, only `tokenizer.json` and `tokenizer_reference.json` are written to the
+fixtures. The model weights are not loaded and the large reference data is not rewritten.
+
 To add an audio, add one entry to `AUDIOS` and run the script again.
 """
 
@@ -22,6 +25,7 @@ import contextlib
 import itertools
 import json
 import os
+import shutil
 import sys
 import types
 import unicodedata
@@ -130,10 +134,14 @@ def check_transformers_commit() -> None:
         sys.exit(f"transformers commit is {commit}, expected {TRANSFORMERS_COMMIT}")
 
 
-def model_dir(weights: bool = True) -> Path:
+def model_dir(with_weights: bool = True) -> Path:
     path = data_dir() / "models" / "cohere-transcribe-2.0-nano" / MODEL_REVISION
-    patterns = ["*.json", "*.jinja"] + (["model.safetensors"] if weights else [])
-    snapshot_download(MODEL_REPO, revision=MODEL_REVISION, local_dir=path, allow_patterns=patterns)
+    snapshot_download(
+        MODEL_REPO,
+        revision=MODEL_REVISION,
+        local_dir=path,
+        allow_patterns=["*.json", "*.jinja"] + (["model.safetensors"] if with_weights else []),
+    )
     return path
 
 
@@ -268,6 +276,54 @@ def save_big(tensors: dict[str, torch.Tensor], dest: Path) -> None:
             sys.exit(1)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+# Token id sequences decoded by the official tokenizer into `tokenizer_reference.json`.
+# Each item is a list of token strings; the ids are looked up in the tokenizer.
+TOKENIZER_CASES = [
+    # Valid UTF-8 (3 bytes), and the same bytes cut short.
+    ["<0xE3>", "<0x81>", "<0x82>"],
+    ["<0xE3>", "<0x81>"],
+    ["<0xE3>", "<0x81>", "\u2581", "<0x41>"],
+    # Invalid byte on its own, and valid and invalid bytes in the same run.
+    ["<0xFF>"],
+    ["<0xE3>", "<0x81>", "<0x82>", "<0xFF>"],
+    ["<0xFF>", "<0xE3>", "<0x81>", "<0x82>"],
+    # A special token between the bytes of one character.
+    ["<0xE3>", "<|endoftext|>", "<0x81>", "<0x82>"],
+    # Ordinary words with special tokens.
+    ["<|startoftranscript|>", "\u2581Hello", "\u2581world", "<|endoftext|>"],
+    ["\u2581Hello", "<|endoftext|>"],
+    # Leading spaces.
+    ["\u2581"],
+    ["\u2581", "\u2581", "\u2581Hello"],
+    ["\u2581", "\u2581", "\u2581", "\u2581Hello"],
+    # Several ordinary words.
+    ["\u2581Hello", "\u2581world", "\u2581the", "\u2581is"],
+]
+
+
+def dump_tokenizer_reference(mdir: Path, tokenizer) -> None:
+    """Copy the official `tokenizer.json` and write decoded text of the test id sequences."""
+    shutil.copyfile(mdir / "tokenizer.json", FIXTURES_DIR / "tokenizer.json")
+    cases = []
+    for tokens in TOKENIZER_CASES:
+        ids = tokenizer.convert_tokens_to_ids(tokens)
+        if tokenizer.unk_token_id in ids:
+            sys.exit(f"unknown token in {tokens}")
+        cases.append(
+            {
+                "ids": ids,
+                "tokens": tokens,
+                "text": tokenizer.decode(ids, skip_special_tokens=True),
+            }
+        )
+    record = {
+        "model_revision": MODEL_REVISION,
+        "transformers_commit": TRANSFORMERS_COMMIT,
+        "cases": cases,
+    }
+    (FIXTURES_DIR / "tokenizer_reference.json").write_text(sort_json(record), encoding="utf-8")
 
 
 def sort_json(obj) -> str:
@@ -709,7 +765,12 @@ def write_cases(processor) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--tokenizer-only",
+        action="store_true",
+        help="write only the tokenizer data in fixtures, without loading the model",
+    )
     parser.add_argument(
         "--cases-only",
         action="store_true",
@@ -719,12 +780,18 @@ def main() -> None:
     args = parser.parse_args()
 
     check_transformers_commit()
+    if args.tokenizer_only:
+        FIXTURES_DIR.mkdir(parents=True, exist_ok=True)
+        mdir = model_dir(with_weights=False)
+        dump_tokenizer_reference(mdir, AutoProcessor.from_pretrained(mdir).tokenizer)
+        print(f"fixtures: {FIXTURES_DIR}")
+        return
     check_unidata_version()
     check_mt19937()
     torch.set_grad_enabled(False)
 
     if args.cases_only:
-        write_cases(AutoProcessor.from_pretrained(model_dir(weights=False)))
+        write_cases(AutoProcessor.from_pretrained(model_dir(with_weights=False)))
         print(f"fixtures: {FIXTURES_DIR}")
         return
 
@@ -745,6 +812,7 @@ def main() -> None:
     extractor = processor.feature_extractor
     dump_frontend_reference(extractor)
     tokenizer = processor.tokenizer
+    dump_tokenizer_reference(mdir, tokenizer)
     pad_id = tokenizer.pad_token_id
 
     # Hooks that capture the intermediate tensors of the encoder and the bridge.
