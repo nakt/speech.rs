@@ -17,6 +17,15 @@ The Rust implementation is compared against these values one stage at a time.
 uv run --project tools/reference python tools/reference/dump_reference.py
 ```
 
+To write only the tokenizer data (`fixtures/cohere-transcribe2/tokenizer.json` and `tokenizer_reference.json`), run:
+
+```bash
+uv run --project tools/reference python tools/reference/dump_reference.py --tokenizer-only
+```
+
+This mode does not load the model weights and does not rewrite the audio, the mel features or the large reference data outside the repository.
+The full run (without the option) also writes these two files.
+
 The script downloads the model at the revision `5c711e69110b7a9759876fe2e1ad4d831ab7bdc8` (`CohereLabs/cohere-transcribe-2.0-nano`) if it is not present yet, and the test clips from the model repository.
 
 Locations:
