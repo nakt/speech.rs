@@ -8,14 +8,19 @@ Large data (encoder and decoder intermediate tensors, dither noise) goes to
 
 Usage: `uv run --project tools/reference python tools/reference/dump_reference.py`
 
+With `--tokenizer-only`, only `tokenizer.json` and `tokenizer_reference.json` are written to the
+fixtures. The model weights are not loaded and the large reference data is not rewritten.
+
 To add an audio, add one entry to `AUDIOS` and run the script again.
 """
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import json
 import os
+import shutil
 import sys
 import wave
 from importlib import metadata
@@ -85,13 +90,13 @@ def check_transformers_commit() -> None:
         sys.exit(f"transformers commit is {commit}, expected {TRANSFORMERS_COMMIT}")
 
 
-def model_dir() -> Path:
+def model_dir(with_weights: bool = True) -> Path:
     path = data_dir() / "models" / "cohere-transcribe-2.0-nano" / MODEL_REVISION
     snapshot_download(
         MODEL_REPO,
         revision=MODEL_REVISION,
         local_dir=path,
-        allow_patterns=["*.json", "*.jinja", "model.safetensors"],
+        allow_patterns=["*.json", "*.jinja"] + (["model.safetensors"] if with_weights else []),
     )
     return path
 
@@ -204,12 +209,74 @@ def dump_frontend_reference(extractor) -> None:
     save_file(tensors, str(FIXTURES_DIR / "frontend_reference.safetensors"))
 
 
+# Token id sequences decoded by the official tokenizer into `tokenizer_reference.json`.
+# Each item is a list of token strings; the ids are looked up in the tokenizer.
+TOKENIZER_CASES = [
+    # Valid UTF-8 (3 bytes), and the same bytes cut short.
+    ["<0xE3>", "<0x81>", "<0x82>"],
+    ["<0xE3>", "<0x81>"],
+    ["<0xE3>", "<0x81>", "\u2581", "<0x41>"],
+    # Invalid byte on its own, and valid and invalid bytes in the same run.
+    ["<0xFF>"],
+    ["<0xE3>", "<0x81>", "<0x82>", "<0xFF>"],
+    ["<0xFF>", "<0xE3>", "<0x81>", "<0x82>"],
+    # A special token between the bytes of one character.
+    ["<0xE3>", "<|endoftext|>", "<0x81>", "<0x82>"],
+    # Ordinary words with special tokens.
+    ["<|startoftranscript|>", "\u2581Hello", "\u2581world", "<|endoftext|>"],
+    ["\u2581Hello", "<|endoftext|>"],
+    # Leading spaces.
+    ["\u2581"],
+    ["\u2581", "\u2581", "\u2581Hello"],
+    ["\u2581", "\u2581", "\u2581", "\u2581Hello"],
+    # Several ordinary words.
+    ["\u2581Hello", "\u2581world", "\u2581the", "\u2581is"],
+]
+
+
+def dump_tokenizer_reference(mdir: Path, tokenizer) -> None:
+    """Copy the official `tokenizer.json` and write decoded text of the test id sequences."""
+    shutil.copyfile(mdir / "tokenizer.json", FIXTURES_DIR / "tokenizer.json")
+    cases = []
+    for tokens in TOKENIZER_CASES:
+        ids = tokenizer.convert_tokens_to_ids(tokens)
+        if tokenizer.unk_token_id in ids:
+            sys.exit(f"unknown token in {tokens}")
+        cases.append(
+            {
+                "ids": ids,
+                "tokens": tokens,
+                "text": tokenizer.decode(ids, skip_special_tokens=True),
+            }
+        )
+    record = {
+        "model_revision": MODEL_REVISION,
+        "transformers_commit": TRANSFORMERS_COMMIT,
+        "cases": cases,
+    }
+    (FIXTURES_DIR / "tokenizer_reference.json").write_text(sort_json(record), encoding="utf-8")
+
+
 def sort_json(obj) -> str:
     return json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--tokenizer-only",
+        action="store_true",
+        help="write only the tokenizer data in fixtures, without loading the model",
+    )
+    args = parser.parse_args()
+
     check_transformers_commit()
+    if args.tokenizer_only:
+        FIXTURES_DIR.mkdir(parents=True, exist_ok=True)
+        mdir = model_dir(with_weights=False)
+        dump_tokenizer_reference(mdir, AutoProcessor.from_pretrained(mdir).tokenizer)
+        print(f"fixtures: {FIXTURES_DIR}")
+        return
     check_mt19937()
     torch.set_grad_enabled(False)
 
@@ -230,6 +297,7 @@ def main() -> None:
     extractor = processor.feature_extractor
     dump_frontend_reference(extractor)
     tokenizer = processor.tokenizer
+    dump_tokenizer_reference(mdir, tokenizer)
     pad_id = tokenizer.pad_token_id
 
     # Hooks that capture the intermediate tensors of the encoder and the bridge.
