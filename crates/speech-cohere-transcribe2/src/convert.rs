@@ -113,6 +113,7 @@ fn to_f32(name: &str, dtype: Dtype, data: &[u8]) -> Result<Vec<f32>, ConvertErro
 /// Reads `model.safetensors`, `config.json`, `processor_config.json`,
 /// `generation_config.json` and `tokenizer.json`.
 /// Every floating-point tensor is written as f32 under its official name.
+/// A rank-0 (scalar) tensor is written with shape `[1]`, because GGUF cannot hold scalars.
 /// Tensors whose name ends in `num_batches_tracked` and whose dtype is I64 are skipped.
 /// Any other tensor that is not floating point stops the conversion.
 /// Returns the number of tensors written.
@@ -142,7 +143,12 @@ pub fn convert_to_gguf(
             continue;
         }
         let values = to_f32(&name, view.dtype(), view.data())?;
-        let tensor = Tensor::from_vec(values, view.shape().to_vec(), &Device::Cpu)?;
+        // GGUF cannot hold rank-0 tensors, so a scalar is stored with shape [1].
+        let shape = match view.shape() {
+            [] => vec![1],
+            dims => dims.to_vec(),
+        };
+        let tensor = Tensor::from_vec(values, shape, &Device::Cpu)?;
         qtensors.push(QTensor::quantize(&tensor, GgmlDType::F32)?);
         names.push(name);
     }

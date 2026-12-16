@@ -627,6 +627,8 @@ The converter reads `model.safetensors`, `config.json`, `processor_config.json`,
   A tensor with that name and another dtype follows the other rules: a floating-point one is written as f32, and any other one stops the conversion.
   They are int64 scalars that inference does not use; Nano has 24 of them, so the GGUF has the number of safetensors tensors minus 24 (915 of 939).
 - Any other tensor whose dtype is not floating point stops the conversion with an error that names the tensor and its dtype.
+- A floating-point rank-0 (scalar) tensor is written with shape `[1]`, because GGUF cannot hold rank-0 tensors.
+  Nano has no such tensor.
 
 ### Metadata keys
 

@@ -149,3 +149,28 @@ fn keeps_float_tensor_with_skipped_suffix() {
             .is_err()
     );
 }
+
+#[test]
+fn writes_scalar_float_tensor_with_shape_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let bf = bf16_bytes(&[2.5]);
+    let mut tensors: HashMap<String, TensorView> = HashMap::new();
+    tensors.insert(
+        "encoder.scale".into(),
+        TensorView::new(Dtype::BF16, vec![], &bf).unwrap(),
+    );
+    safetensors::serialize_to_file(tensors, None, &dir.path().join("model.safetensors")).unwrap();
+    std::fs::write(dir.path().join("config.json"), CONFIG).unwrap();
+    std::fs::write(dir.path().join("processor_config.json"), PROCESSOR).unwrap();
+    std::fs::write(dir.path().join("generation_config.json"), GENERATION).unwrap();
+    std::fs::write(dir.path().join("tokenizer.json"), TOKENIZER).unwrap();
+
+    let out = dir.path().join("out.gguf");
+    let count = convert_to_gguf(dir.path(), &out, Precision::F32).unwrap();
+    assert_eq!(count, 1);
+
+    let model = GgufModel::open(&out).unwrap();
+    let t = model.tensor("encoder.scale").unwrap();
+    assert_eq!(t.dims(), &[1]);
+    assert_eq!(t.to_vec1::<f32>().unwrap(), vec![2.5]);
+}
