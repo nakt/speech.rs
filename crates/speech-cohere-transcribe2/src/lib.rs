@@ -4,10 +4,14 @@ pub mod convert;
 pub mod decoder;
 pub mod frontend;
 pub mod gguf;
+pub mod prompt;
+pub mod tokenizer;
 pub mod torch_randn;
 
 pub use convert::{ConvertError, Precision, convert_to_gguf};
 pub use decoder::{Decoder, DecoderConfig, DecoderError, DecoderState};
 pub use frontend::{FrontendError, MelConfig, MelFeatures, log_mel_spectrogram};
 pub use gguf::{GgufError, GgufModel};
+pub use prompt::{Language, PromptError, TranscriptMode, build_prompt};
+pub use tokenizer::{Tokenizer, TokenizerError};
 pub use torch_randn::{RandnError, torch_randn};
