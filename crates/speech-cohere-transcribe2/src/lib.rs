@@ -1,7 +1,11 @@
 //! Cohere Transcribe 2 model implementation.
 
 pub mod convert;
+pub mod frontend;
 pub mod gguf;
+pub mod torch_randn;
 
 pub use convert::{ConvertError, Precision, convert_to_gguf};
+pub use frontend::{FrontendError, MelConfig, MelFeatures, log_mel_spectrogram};
 pub use gguf::{GgufError, GgufModel};
+pub use torch_randn::{RandnError, torch_randn};

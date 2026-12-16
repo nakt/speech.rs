@@ -9,9 +9,11 @@ repository.workspace = true
 [dependencies]
 candle-core.workspace = true
 half.workspace = true
+realfft.workspace = true
 safetensors.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+speech-core = { path = "../speech-core" }
 tempfile.workspace = true

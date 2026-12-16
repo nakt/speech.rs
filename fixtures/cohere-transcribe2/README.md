@@ -41,6 +41,19 @@ For each audio `<name>`:
   The last row is zero, as in the official output.
   The dither of the official implementation is applied.
 
+`frontend_reference.safetensors` holds small data for testing the mel front end without weights or large data.
+All tensors are float32.
+
+| Tensor | Shape | Meaning |
+| --- | --- | --- |
+| `randn.<L>` | (L) | `torch.randn(L, dtype=torch.float32)` from `torch.Generator().manual_seed(L)`, for L in 16, 17, 31, 1000 and 16001 (the list is `RANDN_LENGTHS` in the script) |
+| `mel_filters` | (128, 257) | The mel filter bank `extractor.mel_filters` of the official feature extractor |
+| `window` | (400) | `torch.hann_window(400, periodic=False)`, the analysis window |
+
+The lengths 17 and 31 have a partial block of 16 values, and 1000 and 16001 have several blocks and a partial block, so the redraw of the last 16 values is covered.
+The audio lengths above are all multiples of 16, so they do not cover it.
+Lengths below 16 use another procedure in PyTorch and are not covered.
+
 `dither_check.json` records the check of the dither procedure of `docs/models/cohere-transcribe2.md`, see below.
 
 ## Large data outside the repository
@@ -72,8 +85,9 @@ The leading batch dimension of size 1 is removed.
   This confirms the seed and the generator described in the specification note.
 - `official_vs_emulated_mt19937` compares the captured noise with a re-implementation of the procedure of the specification note (mt19937 seeded with `L`, 24-bit uniform values, Box-Muller on blocks of 16, the last 16 values redrawn when `L` is not a multiple of 16) written with numpy float32.
   The two are not bit-exact (about 64 % of the values are equal, and the maximum absolute difference is about 2e-6 for noise values of magnitude up to about 5), which comes from the `log`, `cos` and `sin` implementations used by PyTorch.
-  A Rust implementation is expected to match within this tolerance, and a bit-exact match needs the same math functions as PyTorch.
+  A Rust implementation is expected to match the official noise within an absolute tolerance of 1e-5, which is based on the measured maximum difference of 2.1e-6 (about 5 times larger).
+  A bit-exact match needs the same math functions as PyTorch and is not required.
 
 ## Size
 
-The files in the repository total about 5 MB, within the 20 MB budget.
+The files in the repository total about 5.5 MB, within the 20 MB budget.

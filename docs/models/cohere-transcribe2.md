@@ -561,7 +561,7 @@ Block index `b` runs over 0 to 3 (one block per entry of `word_boundary_dilation
 ### Name mapping to transformers
 
 The checkpoint uses NeMo-style names; `conversion_mapping.py` renames them on load.
-The Rust port keeps the checkpoint names (agreement A22); the mapping is listed to ease reading the transformers code.
+The Rust port keeps the checkpoint tensor names (see [Tensors](#tensors) in the GGUF file format); the mapping is listed to ease reading the transformers code.
 
 | Checkpoint | transformers |
 | --- | --- |
@@ -610,7 +610,9 @@ They are outside the scope of the first release and their tensors are listed abo
 - `preprocessor.featurizer.*` and `aux_ctc.*` are not needed for transcription; the converter still writes them as f32.
 - The encoder tensor has up to one more frame than the valid length; any implementation must pass the valid length `ceil(T / 8)` (with `T = L // 160`) to attention and to the convolution module, or compute only over valid frames.
 - Dither noise is part of the official features.
-  Whether a production implementation reproduces it is decided in the M1 plan; the reference data stores the seed and the noise.
+  The Rust implementation re-implements the PyTorch procedure described in [Dither](#dither) (mt19937 plus Box-Muller) and does not aim for bit-exact noise.
+  The mel features are accepted when, per chunk, the maximum element-wise absolute difference from the official features is at most 1e-3 and the mean over the valid frames is at most 1e-5.
+  Measured on macOS with the re-implemented noise: the maximum difference is 7.4e-5 to 2.2e-4 and the mean is 3.4e-7 to 1.4e-6 over the four reference chunks (about the same with the official noise).
 
 ## GGUF file format
 

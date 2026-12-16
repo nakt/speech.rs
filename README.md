@@ -28,8 +28,8 @@ Inspired by [speech.cpp](https://github.com/nyosegawa/speech.cpp), which runs sp
 
 | Path | Contents |
 | --- | --- |
-| `crates/speech-core` | Model-independent parts (audio input, splitting of long audio); empty for now |
-| `crates/speech-cohere-transcribe2` | Cohere Transcribe 2: conversion to GGUF and reading of GGUF files |
+| `crates/speech-core` | Model-independent parts (audio input, splitting of long audio); currently reads 16 kHz mono 16-bit wav files |
+| `crates/speech-cohere-transcribe2` | Cohere Transcribe 2: conversion to GGUF, reading of GGUF files, and mel feature computation |
 | `crates/speech-cli` | The `speech` command |
 | `docs/models/` | Specifications of the supported models |
 | `tools/reference/` | Script that dumps reference data from the official implementation |
@@ -80,7 +80,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The tests use only the small data in `fixtures/` and do not need the model weights.
+The tests do not need the model weights.
+Most use only the small data in `fixtures/`.
+A few tests compare against large reference data (created by following [tools/reference/README.md](tools/reference/README.md)) and only do the comparison when that data exists; without it they pass and print the reason.
 
 To regenerate the reference data from the official implementation, see [tools/reference/README.md](tools/reference/README.md).
 
