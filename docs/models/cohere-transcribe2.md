@@ -695,7 +695,9 @@ They are outside the scope of the first release and their tensors are listed abo
   Before the dither fix below, this step was wrong in the release build.
   A simulation that quantizes the inputs in blocks of 256 (the path of x86 CPUs with VNNI, where candle uses 256-element blocks when k is a multiple of 256) was also wrong at this step, and its FLEURS rate was 0.079 %.
 - The pass of (a) is a result of this environment (macOS aarch64).
-  Whether (a) stays as it is (alternatives: feed the official mel to (a), or allow a flip at such a narrow step) is decided together with the x86 criterion with the user in the second half of M5.
+  `tests/q8.rs` judges (a) on macOS aarch64 only; on other platforms it prints each mismatch (segment, step, official top-two gap, Rust and official tokens) without judging it.
+  The criteria of the other platforms, and whether (a) stays as it is (alternatives: feed the official mel to (a), or allow a flip at such a narrow step), are decided together with the x86 criterion with the user in the second half of M5.
+  Until then, a broken q8 path on other platforms is caught by (b), which is judged on every platform, and by the weight-free test `small_model_q8_is_close_to_f32` (`tests/decoder.rs`, run in CI), which bounds the relative error between f32 and q8 by 10 %.
 - The dither noise (`torch_randn`) changed by one ulp with the build profile, because an optimized build merges `cos` and `sin` into one `sincos` call.
   The two calls are now kept apart with `black_box`, so the noise no longer depends on the build profile (commit 7e76f5a).
 
