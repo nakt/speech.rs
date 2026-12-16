@@ -456,6 +456,15 @@ Energy search (`_find_split_point_energy(waveform, start, end)`), on the wavefor
 
 The dither of each chunk is seeded with that chunk's own length, as described in [Dither](#dither).
 
+Details that matter for matching the official splitting exactly:
+
+- Python's `round` rounds half to even, so `chunk_size` and `context` are computed with round-half-to-even, not round-half-up.
+- The check in step 1 is a floating-point comparison of `N / sr` with the threshold (`N / 16000 <= 30`), not an integer comparison of `N` with `30 * 16000`.
+  The Rust implementation uses the same `f64` division and comparison.
+- The Rust implementation is in `crates/speech-core/src/long_audio.rs`.
+  Its split points match the official ones for the six reference audios and for the synthetic waveform cases in `fixtures/cohere-transcribe2/split_cases.json`, where the cases also cover a search range shorter than the window, ties between windows and rounding.
+- The three audios added for long-audio coverage (`es_clean_unsplit`, `zh_verbatim_over35`, `en_verbatim_long`) have a final text from the per-chunk path (`text`) equal to the text from the batch path (`batch_path_text`).
+
 Text joining (`CohereAsrV2Processor.decode` with `audio_chunk_index`, and `_reassemble_chunk_texts`):
 
 1. Each chunk is decoded to text and stripped.
@@ -465,6 +474,14 @@ Text joining (`CohereAsrV2Processor.decode` with `audio_chunk_index`, and `_reas
 5. When the language is not given (`<|unklang|>`), the join is empty if more than half of the letters of the unspaced joined text are Chinese characters or kana, and a space otherwise.
    A letter is a character whose Unicode category starts with `L`.
    The character ranges counted as Chinese or kana are 0x4E00-0x9FFF, 0x3400-0x4DBF, 0x20000-0x2A6DF, 0x2A700-0x2B73F, 0x2B740-0x2B81F, 0x2B820-0x2CEAF, 0xF900-0xFAFF, 0x2F800-0x2FA1F, 0x3040-0x30FF, 0x31F0-0x31FF and 0xFF66-0xFF9F.
+
+Details that matter for matching the official joining exactly:
+
+- The characters removed by stripping are those of Python's `str.strip()`: Rust's `char::is_whitespace` set plus U+001C to U+001F.
+  Rust's `str::trim` does not remove U+001C to U+001F, so it is not used.
+- "Letter" follows the Unicode 15.0 general category of the official Python environment (`unicodedata`), not Rust's `char::is_alphabetic`, which uses the Alphabetic property and counts, for example, Arabic vowel signs (U+064E, category Mn).
+  The Rust implementation uses a generated table of ranges (`crates/speech-core/src/unicode_letters.rs`), produced by the reference-data script from Python 3.12 (Unicode 15.0).
+- The Rust implementation is in `crates/speech-core/src/text_join.rs`.
 
 ## Tensor inventory
 
@@ -621,6 +638,10 @@ They are outside the scope of the first release and their tensors are listed abo
   The Rust implementation re-implements the PyTorch procedure described in [Dither](#dither) (mt19937 plus Box-Muller) and does not aim for bit-exact noise.
   The mel features are accepted when, per chunk, the maximum element-wise absolute difference from the official features is at most 1e-3 and the mean over the valid frames is at most 1e-5.
   Measured on macOS with the re-implemented noise: the maximum difference is 7.4e-5 to 2.2e-4 and the mean is 3.4e-7 to 1.4e-6 over the four reference chunks (about the same with the official noise).
+- The Rust splitting of long audio compares window energies in `f64`, and does not reproduce the summation order of the official float32 `sqrt(mean(x^2))`.
+  Its split points equal the official ones, sample for sample, for every audio of the reference data.
+  For an audio whose smallest and second smallest window energies differ only by about the float32 rounding error, it may split at a different position than the official implementation.
+  In the reference data the smallest relative difference between these two energies is 0.4 %, far above that error.
 - The Rust encoder computes one chunk at a time over the `T` valid mel frames only (the extra last row of the mel features is not used) and handles no attention or convolution masks.
   The number of encoder frames is `ceil(T / 8)`, from applying `n -> (n - 1) / 2 + 1` three times.
   With the official encoder, running `T` rows and running `T + 1` rows with the last row masked give the same values on the valid frames for `T = 994` to `1002`: exactly the same when `T mod 8` is not 0, and a maximum difference of 3.7e-5 (encoder bridge) when it is 0.

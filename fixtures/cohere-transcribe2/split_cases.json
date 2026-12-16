@@ -1,0 +1,366 @@
+{
+  "audio_file": "audio/split_cases.wav",
+  "cases": [
+    {
+      "max_audio_clip_s": 0.5,
+      "min_energy_window_samples": 160,
+      "name": "three_chunks_valleys",
+      "num_samples": 22000,
+      "overlap_chunk_second": 0.25,
+      "sampling_rate": 16000,
+      "spans": [
+        [
+          0,
+          5920
+        ],
+        [
+          5920,
+          11840
+        ],
+        [
+          11840,
+          17920
+        ],
+        [
+          17920,
+          22000
+        ]
+      ],
+      "start_sample": 0
+    },
+    {
+      "max_audio_clip_s": 0.5,
+      "min_energy_window_samples": 160,
+      "name": "zero_windows_first",
+      "num_samples": 12000,
+      "overlap_chunk_second": 0.25,
+      "sampling_rate": 16000,
+      "spans": [
+        [
+          0,
+          4480
+        ],
+        [
+          4480,
+          12000
+        ]
+      ],
+      "start_sample": 22000
+    },
+    {
+      "max_audio_clip_s": 0.5,
+      "min_energy_window_samples": 1600,
+      "name": "range_shorter_than_window",
+      "num_samples": 20000,
+      "overlap_chunk_second": 0.0625,
+      "sampling_rate": 16000,
+      "spans": [
+        [
+          0,
+          7500
+        ],
+        [
+          7500,
+          15000
+        ],
+        [
+          15000,
+          20000
+        ]
+      ],
+      "start_sample": 34000
+    },
+    {
+      "max_audio_clip_s": 0.5,
+      "min_energy_window_samples": 160,
+      "name": "overlap_equals_max",
+      "num_samples": 22000,
+      "overlap_chunk_second": 0.5,
+      "sampling_rate": 16000,
+      "spans": [
+        [
+          0,
+          4800
+        ],
+        [
+          4800,
+          11840
+        ],
+        [
+          11840,
+          18880
+        ],
+        [
+          18880,
+          22000
+        ]
+      ],
+      "start_sample": 54000
+    },
+    {
+      "max_audio_clip_s": 0.5,
+      "min_energy_window_samples": 160,
+      "name": "overlap_larger_than_max",
+      "num_samples": 22000,
+      "overlap_chunk_second": 0.75,
+      "sampling_rate": 16000,
+      "spans": [
+        [
+          0,
+          4800
+        ],
+        [
+          4800,
+          11840
+        ],
+        [
+          11840,
+          18880
+        ],
+        [
+          18880,
+          22000
+        ]
+      ],
+      "start_sample": 76000
+    },
+    {
+      "max_audio_clip_s": 0.5,
+      "min_energy_window_samples": 160,
+      "name": "overlap_zero",
+      "num_samples": 20000,
+      "overlap_chunk_second": 0.0,
+      "sampling_rate": 16000,
+      "spans": [
+        [
+          0,
+          7999
+        ],
+        [
+          7999,
+          15998
+        ],
+        [
+          15998,
+          20000
+        ]
+      ],
+      "start_sample": 98000
+    },
+    {
+      "max_audio_clip_s": 0.5,
+      "min_energy_window_samples": 160,
+      "name": "overlap_negative_one_chunk",
+      "num_samples": 12000,
+      "overlap_chunk_second": -0.5,
+      "sampling_rate": 16000,
+      "spans": [
+        [
+          0,
+          12000
+        ]
+      ],
+      "start_sample": 118000
+    },
+    {
+      "max_audio_clip_s": 0.5,
+      "min_energy_window_samples": 160,
+      "name": "overlap_negative_threshold",
+      "num_samples": 16000,
+      "overlap_chunk_second": -0.5,
+      "sampling_rate": 16000,
+      "spans": [
+        [
+          0,
+          16000
+        ]
+      ],
+      "start_sample": 130000
+    },
+    {
+      "max_audio_clip_s": 0.5,
+      "min_energy_window_samples": 160,
+      "name": "overlap_negative_threshold_plus_one",
+      "num_samples": 16001,
+      "overlap_chunk_second": -0.5,
+      "sampling_rate": 16000,
+      "spans": [
+        [
+          0,
+          7999
+        ],
+        [
+          7999,
+          15998
+        ],
+        [
+          15998,
+          16001
+        ]
+      ],
+      "start_sample": 146000
+    },
+    {
+      "max_audio_clip_s": 0.5,
+      "min_energy_window_samples": 160,
+      "name": "length_equals_chunk_size",
+      "num_samples": 8000,
+      "overlap_chunk_second": 0.25,
+      "sampling_rate": 16000,
+      "spans": [
+        [
+          0,
+          8000
+        ]
+      ],
+      "start_sample": 162001
+    },
+    {
+      "max_audio_clip_s": 0.5,
+      "min_energy_window_samples": 160,
+      "name": "length_chunk_size_plus_one",
+      "num_samples": 8001,
+      "overlap_chunk_second": 0.25,
+      "sampling_rate": 16000,
+      "spans": [
+        [
+          0,
+          5920
+        ],
+        [
+          5920,
+          8001
+        ]
+      ],
+      "start_sample": 170001
+    },
+    {
+      "max_audio_clip_s": 0.5,
+      "min_energy_window_samples": 160,
+      "name": "length_equals_threshold",
+      "num_samples": 4000,
+      "overlap_chunk_second": 0.25,
+      "sampling_rate": 16000,
+      "spans": [
+        [
+          0,
+          4000
+        ]
+      ],
+      "start_sample": 178002
+    },
+    {
+      "max_audio_clip_s": 0.5,
+      "min_energy_window_samples": 160,
+      "name": "length_threshold_plus_one",
+      "num_samples": 4001,
+      "overlap_chunk_second": 0.25,
+      "sampling_rate": 16000,
+      "spans": [
+        [
+          0,
+          4001
+        ]
+      ],
+      "start_sample": 182002
+    },
+    {
+      "max_audio_clip_s": 0.5,
+      "min_energy_window_samples": 160,
+      "name": "last_window_zero",
+      "num_samples": 12000,
+      "overlap_chunk_second": 0.25,
+      "sampling_rate": 16000,
+      "spans": [
+        [
+          0,
+          5440
+        ],
+        [
+          5440,
+          12000
+        ]
+      ],
+      "start_sample": 186003
+    },
+    {
+      "max_audio_clip_s": 0.25390625,
+      "min_energy_window_samples": 160,
+      "name": "round_half_to_even_down",
+      "num_samples": 12000,
+      "overlap_chunk_second": 0.12890625,
+      "sampling_rate": 16000,
+      "spans": [
+        [
+          0,
+          2800
+        ],
+        [
+          2800,
+          5920
+        ],
+        [
+          5920,
+          8880
+        ],
+        [
+          8880,
+          12000
+        ]
+      ],
+      "start_sample": 198003
+    },
+    {
+      "max_audio_clip_s": 0.26171875,
+      "min_energy_window_samples": 160,
+      "name": "round_half_to_even_up",
+      "num_samples": 12000,
+      "overlap_chunk_second": 0.12890625,
+      "sampling_rate": 16000,
+      "spans": [
+        [
+          0,
+          2926
+        ],
+        [
+          2926,
+          5852
+        ],
+        [
+          5852,
+          8938
+        ],
+        [
+          8938,
+          12000
+        ]
+      ],
+      "start_sample": 210003
+    },
+    {
+      "max_audio_clip_s": 2.0,
+      "min_energy_window_samples": 1600,
+      "name": "window_1600",
+      "num_samples": 70000,
+      "overlap_chunk_second": 1.0,
+      "sampling_rate": 16000,
+      "spans": [
+        [
+          0,
+          22400
+        ],
+        [
+          22400,
+          44800
+        ],
+        [
+          44800,
+          70000
+        ]
+      ],
+      "start_sample": 222003
+    }
+  ],
+  "num_samples": 292003,
+  "transformers_commit": "c354f11433419623ffe961c10ff62c0293430883"
+}

@@ -6,7 +6,11 @@ repository.
 Large data (encoder and decoder intermediate tensors, dither noise) goes to
 `${SPEECH_RS_DATA_DIR:-~/.cache/speech-rs}/reference/cohere-transcribe2/<revision>-<commit12>/`.
 
-Usage: `uv run --project tools/reference python tools/reference/dump_reference.py`
+Usage: `uv run --project tools/reference --python 3.12 python tools/reference/dump_reference.py`
+(Python 3.12 is needed for the Unicode 15.0 data, see `check_unidata_version`).
+
+`--cases-only` writes only the data that needs no model weights (the split cases, the join cases and
+the table of letters) and leaves the audios, the mel features and the large data untouched.
 
 With `--tokenizer-only`, only `tokenizer.json` and `tokenizer_reference.json` are written to the
 fixtures. The model weights are not loaded and the large reference data is not rewritten.
@@ -18,10 +22,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import itertools
 import json
 import os
 import shutil
 import sys
+import types
+import unicodedata
 import wave
 from importlib import metadata
 from pathlib import Path
@@ -31,6 +38,8 @@ import torch
 from huggingface_hub import hf_hub_download, snapshot_download
 from safetensors.torch import save_file
 from transformers import AutoProcessor, CohereAsrV2ForConditionalGeneration
+from transformers.models.cohere_asr.feature_extraction_cohere_asr import CohereAsrFeatureExtractor
+from transformers.models.cohere_asr_v2 import processing_cohere_asr_v2 as official_processing
 
 MODEL_REPO = "CohereLabs/cohere-transcribe-2.0-nano"
 MODEL_REVISION = "5c711e69110b7a9759876fe2e1ad4d831ab7bdc8"
@@ -47,6 +56,8 @@ RANDN_LENGTHS = [16, 17, 31, 1000, 16001]
 # The list of audios.
 # `sources` are the files in `tests/audio/` of the model repository, concatenated in this order.
 # `language` is a language code and `mode` is `verbatim` or `clean`.
+# `mel_in_fixtures` (default True) is False for the audios whose mel features are not stored in
+# `fixtures/` (to keep it small); their mel goes to the large data as `chunk<c>.mel`.
 AUDIOS = [
     {
         "name": "ja_verbatim_short",
@@ -71,10 +82,43 @@ AUDIOS = [
             "ja_jp-1744__row_000641.wav",
         ],
     },
+    {
+        # Longer than 30 s and at most 35 s, so that it is not split.
+        "name": "es_clean_unsplit",
+        "language": "es",
+        "mode": "clean",
+        "sources": ["es_419-1664__row_000265.wav", "es_419-1729__row_000047.wav"],
+        "mel_in_fixtures": False,
+    },
+    {
+        # 320 samples over 35 s, so that it is split into 2 chunks; Chinese is joined without spaces.
+        "name": "zh_verbatim_over35",
+        "language": "zh",
+        "mode": "verbatim",
+        "sources": ["cmn_hans_cn-1759__row_000709.wav", "cmn_hans_cn-1972__row_000562.wav"],
+        "mel_in_fixtures": False,
+    },
+    {
+        # 71.4 s, split into 3 chunks.
+        "name": "en_verbatim_long",
+        "language": "en",
+        "mode": "verbatim",
+        "sources": [
+            "en_us-1852__row_000300.wav",
+            "en_us-1671__row_000110.wav",
+            "en_us-1852__row_000300.wav",
+            "en_us-1671__row_000110.wav",
+        ],
+        "mel_in_fixtures": False,
+    },
 ]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURES_DIR = REPO_ROOT / "fixtures" / "cohere-transcribe2"
+UNICODE_LETTERS_PATH = REPO_ROOT / "crates" / "speech-core" / "src" / "unicode_letters.rs"
+
+# The Unicode version of `unicodedata` that the table of letters is generated from.
+UNICODE_VERSION = "15.0.0"
 
 
 def data_dir() -> Path:
@@ -127,9 +171,9 @@ def build_audio(entry: dict) -> np.ndarray:
             local_dir=data_dir() / "models" / "cohere-transcribe-2.0-nano" / MODEL_REVISION,
         )
         clips.append(read_wav(Path(src)))
-    samples = np.concatenate(clips)
-    write_wav(FIXTURES_DIR / "audio" / f"{entry['name']}.wav", samples)
-    return samples
+    # The wav is written by `main` after the large data is checked, so that a stop in `save_big`
+    # leaves the fixtures of the audio untouched.
+    return np.concatenate(clips)
 
 
 @contextlib.contextmanager
@@ -209,6 +253,31 @@ def dump_frontend_reference(extractor) -> None:
     save_file(tensors, str(FIXTURES_DIR / "frontend_reference.safetensors"))
 
 
+def save_big(tensors: dict[str, torch.Tensor], dest: Path) -> None:
+    """Write large reference data without touching an existing file.
+
+    The data is written to a temporary file in the same directory first.
+    - `dest` does not exist: the temporary file is moved to `dest` with `os.replace`.
+    - `dest` exists with the same bytes: `dest` is left as it is and the temporary file is removed.
+    - `dest` exists with different bytes: `dest` is left as it is, the temporary file is removed,
+      the file name is printed and the script stops with a non-zero exit code.
+    Other processes may be reading `dest`, so it is never overwritten.
+    """
+    tmp = dest.with_name(dest.name + ".tmp")
+    try:
+        save_file(tensors, str(tmp))
+        if not dest.exists():
+            os.replace(tmp, dest)
+            print(f"  wrote {dest.name}")
+        elif dest.read_bytes() == tmp.read_bytes():
+            print(f"  unchanged {dest.name}")
+        else:
+            print(f"ERROR: {dest} differs from the newly generated data; not replaced")
+            sys.exit(1)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 # Token id sequences decoded by the official tokenizer into `tokenizer_reference.json`.
 # Each item is a list of token strings; the ids are looked up in the tokenizer.
 TOKENIZER_CASES = [
@@ -261,12 +330,452 @@ def sort_json(obj) -> str:
     return json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
 
 
+def chunk_spans(splitter, audio: torch.Tensor) -> list[list[int]]:
+    """Chunk spans (`[start, end]` in samples, end exclusive) as the official `__call__` makes them.
+
+    `splitter` is anything with the attributes `max_audio_clip_s`, `overlap_chunk_second`,
+    `sampling_rate` and the method `_split_audio_chunks_energy`: the official feature extractor or
+    the object made by `make_splitter`.
+    An audio of at most `max(0, max_audio_clip_s - overlap_chunk_second)` seconds is one chunk.
+    """
+    threshold_s = max(0.0, splitter.max_audio_clip_s - splitter.overlap_chunk_second)
+    if len(audio) / splitter.sampling_rate <= threshold_s:
+        pieces = [audio]
+    else:
+        pieces = splitter._split_audio_chunks_energy(audio)
+    spans, start = [], 0
+    for piece in pieces:
+        spans.append([start, start + len(piece)])
+        start += len(piece)
+    return spans
+
+
+def make_splitter(config: dict, calls: list):
+    """An object that runs the official splitting functions with the settings of `config`.
+
+    The official functions use only four attributes of the instance, so the class functions are
+    bound to a namespace (the constructor of the official class also builds the mel filter bank,
+    which fails for some sampling rates).
+    Every call of `_find_split_point_energy` is appended to `calls` as `(start, end, result)`.
+    """
+    ns = types.SimpleNamespace(
+        sampling_rate=config["sampling_rate"],
+        max_audio_clip_s=config["max_audio_clip_s"],
+        overlap_chunk_second=config["overlap_chunk_second"],
+        min_energy_window_samples=config["min_energy_window_samples"],
+    )
+    find = types.MethodType(CohereAsrFeatureExtractor._find_split_point_energy, ns)
+
+    def recording_find(waveform, start_idx, end_idx):
+        result = find(waveform, start_idx, end_idx)
+        calls.append((start_idx, end_idx, result))
+        return result
+
+    ns._find_split_point_energy = recording_find
+    ns._split_audio_chunks_energy = types.MethodType(
+        CohereAsrFeatureExtractor._split_audio_chunks_energy, ns
+    )
+    return ns
+
+
+def split_config(max_s: float, overlap_s: float, window: int, rate: int = SAMPLE_RATE) -> dict:
+    return {
+        "sampling_rate": rate,
+        "max_audio_clip_s": max_s,
+        "overlap_chunk_second": overlap_s,
+        "min_energy_window_samples": window,
+    }
+
+
+def synth_wave(
+    seed: int, length: int, valleys: tuple = (), zeros: tuple = (), base: int = 3000
+) -> np.ndarray:
+    """A 16 bit noise (random signs) whose amplitude is `base` except at the valleys.
+
+    `valleys` is a list of `(center, floor)`: around the center the amplitude is `floor` plus
+    1 per sample to the left and 3 per sample to the right, so that one window is clearly the
+    quietest (the slopes differ so that the two windows next to the center are not alike).
+    `zeros` is a list of `(start, end)` ranges set to 0 (exactly 0 energy).
+    """
+    t = np.arange(length)
+    amp = np.full(length, float(base))
+    for center, floor in valleys:
+        d = t - center
+        amp = np.minimum(amp, floor + np.where(d < 0, 1.0, 3.0) * np.abs(d))
+    signs = np.random.RandomState(seed).randint(0, 2, size=length) * 2 - 1
+    wave_ = np.rint(amp).astype(np.int64) * signs
+    for a, b in zeros:
+        wave_[a:b] = 0
+    return wave_.astype("<i2")
+
+
+def split_case_definitions() -> list[dict]:
+    """The synthetic audios and settings for the split cases (see the README of the fixtures).
+
+    Valleys are listed from the first split to the last, with decreasing floors, so that an
+    earlier valley that falls into a later search range is not quieter than the later one.
+    """
+    d = split_config
+    return [
+        {  # 3 or more chunks; the chunk size is 8000 and the search range is 4000 samples.
+            "name": "three_chunks_valleys",
+            "config": d(0.5, 0.25, 160),
+            "length": 22000,
+            "valleys": ((6000, 300), (12000, 200), (18000, 100)),
+        },
+        {  # several windows with the energy 0: the first of them is the split point.
+            "name": "zero_windows_first",
+            "config": d(0.5, 0.25, 160),
+            "length": 12000,
+            "zeros": ((4000 + 2 * 160 + 1, 4000 + 8 * 160),),
+        },
+        {  # the search range (1000) is not longer than the window (1600): the midpoint.
+            "name": "range_shorter_than_window",
+            "config": d(0.5, 0.0625, 1600),
+            "length": 20000,
+        },
+        {  # the overlap equals the chunk length: the search range starts at the chunk start.
+            "name": "overlap_equals_max",
+            "config": d(0.5, 0.5, 160),
+            "length": 22000,
+            "valleys": ((5000, 300), (12000, 200), (19000, 100)),
+        },
+        {  # the overlap is larger than the chunk length.
+            "name": "overlap_larger_than_max",
+            "config": d(0.5, 0.75, 160),
+            "length": 22000,
+            "valleys": ((5000, 300), (12000, 200), (19000, 100)),
+        },
+        {  # the overlap is 0: the search range is 1 sample (the context is at least 1).
+            "name": "overlap_zero",
+            "config": d(0.5, 0.0, 160),
+            "length": 20000,
+        },
+        {  # negative overlap: longer than the chunk, not longer than the early-path threshold.
+            "name": "overlap_negative_one_chunk",
+            "config": d(0.5, -0.5, 160),
+            "length": 12000,
+        },
+        {  # exactly the early-path threshold (1.0 s): one chunk without the splitting function.
+            "name": "overlap_negative_threshold",
+            "config": d(0.5, -0.5, 160),
+            "length": 16000,
+        },
+        {  # 1 sample over the threshold: the splitting function runs.
+            "name": "overlap_negative_threshold_plus_one",
+            "config": d(0.5, -0.5, 160),
+            "length": 16001,
+        },
+        {  # exactly the chunk size: one chunk.
+            "name": "length_equals_chunk_size",
+            "config": d(0.5, 0.25, 160),
+            "length": 8000,
+            "valleys": ((6000, 200),),
+        },
+        {  # 1 sample over the chunk size: 2 chunks.
+            "name": "length_chunk_size_plus_one",
+            "config": d(0.5, 0.25, 160),
+            "length": 8001,
+            "valleys": ((6000, 200),),
+        },
+        {  # exactly max - overlap (0.25 s): not split.
+            "name": "length_equals_threshold",
+            "config": d(0.5, 0.25, 160),
+            "length": 4000,
+        },
+        {  # 1 sample over max - overlap: the splitting function runs, still one chunk.
+            "name": "length_threshold_plus_one",
+            "config": d(0.5, 0.25, 160),
+            "length": 4001,
+        },
+        {  # only the last window of the search range (not examined by the official code) is 0.
+            "name": "last_window_zero",
+            "config": d(0.5, 0.25, 160),
+            "length": 12000,
+            "valleys": ((5500, 200),),
+            "zeros": ((4000 + 24 * 160, 8000),),
+        },
+        {  # chunk size 4062.5 and context 2062.5 samples: Python `round` gives 4062 and 2062.
+            "name": "round_half_to_even_down",
+            "config": d(0.25390625, 0.12890625, 160),
+            "length": 12000,
+            "valleys": ((3000, 300), (6000, 200), (9000, 100)),
+            "rounding": [4062.5, 4062, 2062.5, 2062],
+        },
+        {  # chunk size 4187.5: Python `round` gives 4188 (up, to the even number).
+            "name": "round_half_to_even_up",
+            "config": d(0.26171875, 0.12890625, 160),
+            "length": 12000,
+            "valleys": ((3000, 300), (6000, 200), (9000, 100)),
+            "rounding": [4187.5, 4188, 2062.5, 2062],
+        },
+        {  # a larger window, as in the real settings (the sizes are scaled down).
+            "name": "window_1600",
+            "config": d(2.0, 1.0, 1600),
+            "length": 70000,
+            "valleys": ((24000, 300), (46000, 200)),
+        },
+    ]
+
+
+def check_split_search(waveform: np.ndarray, calls: list, window: int, name: str) -> None:
+    """Check the energy search of the official code, in float64, for the calls that it made.
+
+    - The result equals the first quietest window of float64 (the official code uses `<`).
+    - Where the result is decided by the energy (not the midpoint, not a tie at 0) the smallest
+      and the second smallest mean squares differ by 1e-3 or more in relative terms, so that the
+      different summation order of the Rust implementation cannot change the result.
+    """
+    for start, end, got in calls:
+        if end - start <= window:
+            assert got == (start + end) // 2, (name, start, end, got)
+            continue
+        energies = []
+        for i in range(0, end - start - window, window):
+            x = waveform[start + i : start + i + window].astype(np.float64)
+            energies.append(float(np.mean(x * x)))
+        best = int(np.argmin(energies))
+        assert got == start + best * window, (name, start, end, got, start + best * window)
+        ordered = sorted(energies)
+        if len(ordered) > 1 and ordered[0] == ordered[1]:
+            assert ordered[0] == 0.0, (name, "tie at a non-zero energy")
+        elif len(ordered) > 1:
+            gap = (ordered[1] - ordered[0]) / ordered[1]
+            assert gap >= 1e-3, (name, start, end, "relative gap", gap)
+
+
+def check_exact_float(value: float) -> None:
+    """The value survives a JSON round trip and is a short binary fraction."""
+    assert json.loads(json.dumps(value)) == value
+    assert (value * 1024).is_integer(), value
+
+
+def build_split_cases() -> tuple[np.ndarray, list[dict]]:
+    waves, cases, offset = [], [], 0
+    for index, definition in enumerate(split_case_definitions()):
+        config = definition["config"]
+        for key in ("max_audio_clip_s", "overlap_chunk_second"):
+            check_exact_float(config[key])
+        samples = synth_wave(
+            index + 1,
+            definition["length"],
+            definition.get("valleys", ()),
+            definition.get("zeros", ()),
+        )
+        if "rounding" in definition:
+            chunk_product, chunk_size, context_product, context = definition["rounding"]
+            assert config["max_audio_clip_s"] * config["sampling_rate"] == chunk_product
+            assert chunk_product % 1 == 0.5 and round(chunk_product) == chunk_size
+            assert chunk_size % 2 == 0
+            assert config["overlap_chunk_second"] * config["sampling_rate"] == context_product
+            assert context_product % 1 == 0.5 and round(context_product) == context
+            assert context % 2 == 0
+        audio = torch.from_numpy(samples.astype(np.float32) / np.float32(32768.0))
+        calls: list = []
+        spans = chunk_spans(make_splitter(config, calls), audio)
+        assert spans[0][0] == 0 and spans[-1][1] == len(samples)
+        assert all(a[1] == b[0] for a, b in itertools.pairwise(spans))
+        check_split_search(samples, calls, config["min_energy_window_samples"], definition["name"])
+        waves.append(samples)
+        cases.append(
+            {
+                "name": definition["name"],
+                "start_sample": offset,
+                "num_samples": len(samples),
+                **config,
+                "spans": spans,
+            }
+        )
+        print(f"  split case {definition['name']}: {len(spans)} chunks")
+        offset += len(samples)
+    by_name = {c["name"]: c for c in cases}
+    assert len(by_name["three_chunks_valleys"]["spans"]) >= 3
+    assert len(by_name["overlap_equals_max"]["spans"]) >= 3
+    assert len(by_name["overlap_negative_one_chunk"]["spans"]) == 1
+    assert len(by_name["overlap_negative_threshold"]["spans"]) == 1
+    assert len(by_name["overlap_negative_threshold_plus_one"]["spans"]) > 1
+    assert len(by_name["length_equals_chunk_size"]["spans"]) == 1
+    assert len(by_name["length_chunk_size_plus_one"]["spans"]) == 2
+    zero_first = by_name["zero_windows_first"]["spans"]
+    assert zero_first[0][1] == 4000 + 3 * 160, zero_first
+    return np.concatenate(waves), cases
+
+
+def write_split_cases() -> None:
+    samples, cases = build_split_cases()
+    write_wav(FIXTURES_DIR / "audio" / "split_cases.wav", samples)
+    record = {
+        "audio_file": "audio/split_cases.wav",
+        "num_samples": len(samples),
+        "cases": cases,
+        "transformers_commit": TRANSFORMERS_COMMIT,
+    }
+    (FIXTURES_DIR / "split_cases.json").write_text(sort_json(record), encoding="utf-8")
+
+
+# Texts of the join cases that go through the official `processor.decode`: the language and the
+# texts of the chunks (they are encoded, so that the text is changed by the round trip at most).
+DECODE_CASES = [
+    ("decode_ja", "ja", ["こんにちは、世界。", "今日はいい天気です。", "よろしくお願いします。"]),
+    ("decode_zh", "zh", ["你好，世界。", "今天天气很好。"]),
+    ("decode_en", "en", ["Hello world.", "This is a test.", "Third chunk."]),
+    ("decode_ko", "ko", ["안녕하세요 여러분.", "오늘은 날씨가 좋습니다."]),
+    ("decode_ja_empty_chunk", "ja", ["こんにちは", "", "さようなら"]),
+    ("decode_en_empty_chunk", "en", ["Hello.", "", "World."]),
+    ("decode_en_one_chunk", "en", ["Only one chunk."]),
+    ("decode_none_kana", None, ["こんにちは世界", "ありがとう hello"]),
+    ("decode_none_latin", None, ["Hello there.", "How are you?"]),
+    ("decode_none_empty_chunk", None, ["今日は", "", "晴れです"]),
+    ("decode_none_all_empty", None, ["", ""]),
+]
+
+# Cases that call the official helpers directly: `(name, language, texts)`.
+HELPER_CASES = [
+    ("helpers_half_and_half", None, ["漢字かな", "abcd"]),
+    ("helpers_no_letters", None, ["123", "!?#"]),
+    ("helpers_hangul", None, ["안녕하세요", "여러분"]),
+    ("helpers_prolonged_sound_mark_is_letter", None, ["ーーー", "ab"]),
+    ("helpers_middle_dot_is_not_letter", None, ["ー・・・", "ab"]),
+    ("helpers_halfwidth_katakana", None, ["ｱｲｳｴｵ", "ab"]),
+    ("helpers_supplementary_plane_han", None, ["\U00020000\U00020001\U00020002", "ab"]),
+    ("helpers_arabic_marks_are_not_letters", None, ["漢字", "َََ"]),
+    ("helpers_all_empty", None, ["", "  ", "　"]),
+    ("helpers_whitespace_edges_none", None, ["\x1c\x1d漢字\x1e\x1f", "　かな ", "  abc "]),
+    ("helpers_whitespace_edges_ja", "ja", ["\x1c\x1d漢字\x1e\x1f", "　かな ", "  abc "]),
+    ("helpers_whitespace_edges_en", "en", ["\x1c\x1d漢字\x1e\x1f", "　かな ", "  abc "]),
+    ("helpers_control_only_chunk_en", "en", ["abc", "\x1c", "def"]),
+    ("helpers_empty_middle_ja", "ja", ["abc", "", "def"]),
+    ("helpers_one_chunk_with_spaces", "en", ["  only  "]),
+]
+
+
+def decode_join_case(processor, name: str, language, chunk_texts: list[str]) -> dict:
+    """Run the official `processor.decode` on token rows `prompt + text + <|endoftext|>`."""
+    tokenizer = processor.tokenizer
+    silence = np.zeros(SAMPLE_RATE, dtype=np.float32)
+    prompt = processor.apply_transcription_request(
+        silence, language=language, transcript_mode="verbatim"
+    )["decoder_input_ids"][0].tolist()
+    eos = tokenizer.eos_token_id
+    assert tokenizer.convert_ids_to_tokens(eos) == "<|endoftext|>"
+    rows = [prompt + tokenizer.encode(t, add_special_tokens=False) + [eos] for t in chunk_texts]
+    padded = torch.full((len(rows), max(len(r) for r in rows)), tokenizer.pad_token_id)
+    for i, row in enumerate(rows):
+        padded[i, : len(row)] = torch.tensor(row)
+    index = [(0, i) for i in range(len(rows))]
+    expected = processor.decode(padded, skip_special_tokens=True, audio_chunk_index=index)
+    assert len(expected) == 1
+    texts = [tokenizer.decode(row, skip_special_tokens=True) for row in padded.tolist()]
+    return {
+        "name": name,
+        "method": "decode",
+        "language": language,
+        "texts": texts,
+        "text": expected[0],
+    }
+
+
+def helper_join_case(name: str, language, texts: list[str]) -> dict:
+    """Join with the official helpers by the rule of the last expression of `processor.decode`."""
+    stripped = [t.strip() for t in texts]
+    index = [(0, i) for i in range(len(stripped))]
+    reassemble = official_processing.CohereAsrV2Processor._reassemble_chunk_texts
+    spaced = reassemble(stripped, index, " ")[0]
+    unspaced = reassemble(stripped, index, "")[0]
+    no_space = language in official_processing._NO_SPACE_LANGS or (
+        language is None and official_processing._is_chinese_or_japanese_script(unspaced)
+    )
+    return {
+        "name": name,
+        "method": "helpers",
+        "language": language,
+        "texts": texts,
+        "text": unspaced if no_space else spaced,
+    }
+
+
+def write_join_cases(processor) -> None:
+    cases = [decode_join_case(processor, *c) for c in DECODE_CASES]
+    cases += [helper_join_case(*c) for c in HELPER_CASES]
+    by_name = {c["name"]: c for c in cases}
+    # Spot checks that the cases exercise both ways of joining.
+    assert by_name["decode_ja"]["text"].count(" ") == 0
+    assert " " in by_name["decode_en"]["text"]
+    assert by_name["decode_none_kana"]["text"].startswith("こんにちは世界ありがとう")
+    assert " " in by_name["decode_none_latin"]["text"]
+    assert by_name["helpers_half_and_half"]["text"] == "漢字かな abcd"
+    assert any(not t.strip() for c in cases for t in c["texts"])
+    record = {"cases": cases, "transformers_commit": TRANSFORMERS_COMMIT}
+    (FIXTURES_DIR / "join_cases.json").write_text(sort_json(record), encoding="utf-8")
+    for case in cases:
+        print(f"  join case {case['name']}: {case['text']!r}")
+
+
+def check_unidata_version() -> None:
+    if unicodedata.unidata_version != UNICODE_VERSION:
+        sys.exit(
+            f"unicodedata is Unicode {unicodedata.unidata_version}, expected {UNICODE_VERSION}; "
+            "run with `uv run --project tools/reference --python 3.12`"
+        )
+
+
+def letter_ranges() -> list[tuple[int, int]]:
+    """Ranges (both ends included) of the code points whose general category starts with `L`."""
+    ranges: list[tuple[int, int]] = []
+    for cp in range(0x110000):
+        if not unicodedata.category(chr(cp)).startswith("L"):
+            continue
+        if ranges and ranges[-1][1] == cp - 1:
+            ranges[-1] = (ranges[-1][0], cp)
+        else:
+            ranges.append((cp, cp))
+    return ranges
+
+
+def write_unicode_letters() -> None:
+    check_unidata_version()
+    ranges = letter_ranges()
+    lines = [
+        "//! Ranges of the code points whose Unicode general category starts with `L` (letters).",
+        "//!",
+        "//! Generated by `tools/reference/dump_reference.py`; do not edit by hand.",
+        f"//! Unicode version: {unicodedata.unidata_version} (`unicodedata.unidata_version` of the",
+        "//! Python used by the script).",
+        "//!",
+        "//! Each range is `(first, last)` with both ends included, in ascending order.",
+        "",
+        "#[rustfmt::skip]",
+        "pub(crate) const LETTER_RANGES: &[(u32, u32)] = &[",
+    ]
+    per_line = 4
+    for i in range(0, len(ranges), per_line):
+        items = " ".join(f"(0x{a:04X}, 0x{b:04X})," for a, b in ranges[i : i + per_line])
+        lines.append(f"    {items}")
+    lines.append("];")
+    UNICODE_LETTERS_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"  wrote {UNICODE_LETTERS_PATH.name}: {len(ranges)} ranges")
+
+
+def write_cases(processor) -> None:
+    """The reference data that needs no weights: split cases, join cases, table of letters."""
+    FIXTURES_DIR.mkdir(parents=True, exist_ok=True)
+    write_split_cases()
+    write_join_cases(processor)
+    write_unicode_letters()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--tokenizer-only",
         action="store_true",
         help="write only the tokenizer data in fixtures, without loading the model",
+    )
+    parser.add_argument(
+        "--cases-only",
+        action="store_true",
+        help="write only the data that needs no weights (split cases, join cases, table of "
+        "letters); the model is not loaded and no other file is written",
     )
     args = parser.parse_args()
 
@@ -277,8 +786,14 @@ def main() -> None:
         dump_tokenizer_reference(mdir, AutoProcessor.from_pretrained(mdir).tokenizer)
         print(f"fixtures: {FIXTURES_DIR}")
         return
+    check_unidata_version()
     check_mt19937()
     torch.set_grad_enabled(False)
+
+    if args.cases_only:
+        write_cases(AutoProcessor.from_pretrained(model_dir(with_weights=False)))
+        print(f"fixtures: {FIXTURES_DIR}")
+        return
 
     mdir = model_dir()
     out_dir = (
@@ -323,6 +838,7 @@ def main() -> None:
     encoder.register_forward_hook(encoder_hook)
 
     dither_checks = {}
+    write_cases(processor)
 
     for entry in AUDIOS:
         name, language, mode = entry["name"], entry["language"], entry["mode"]
@@ -336,14 +852,7 @@ def main() -> None:
         lengths = full["attention_mask"].sum(dim=1).tolist()
         n_chunks = len(chunk_index)
         # Chunk spans in samples, from the splitting function of the official feature extractor.
-        pieces = extractor._split_audio_chunks_energy(torch.from_numpy(audio))
-        duration_s = len(audio) / SAMPLE_RATE
-        if duration_s <= extractor.max_audio_clip_s - extractor.overlap_chunk_second:
-            pieces = [torch.from_numpy(audio)]
-        spans, start = [], 0
-        for piece in pieces:
-            spans.append([start, start + len(piece)])
-            start += len(piece)
+        spans = chunk_spans(extractor, torch.from_numpy(audio))
         if len(spans) != n_chunks:
             sys.exit(f"{name}: span count {len(spans)} != chunk count {n_chunks}")
         for (a, b), frames in zip(spans, lengths):
@@ -383,7 +892,10 @@ def main() -> None:
             }
 
             mel = inputs["input_features"][0].contiguous()
-            mel_tensors[pre + "mel"] = mel
+            if entry.get("mel_in_fixtures", True):
+                mel_tensors[pre + "mel"] = mel
+            else:
+                big_tensors[pre + "mel"] = mel
             big_tensors[pre + "dither.noise"] = noise.contiguous()
             big_tensors[pre + "dither.seed"] = torch.tensor([seed], dtype=torch.int64)
 
@@ -442,7 +954,12 @@ def main() -> None:
         if batch_text != text:
             print(f"  NOTE: batch path text differs: {batch_text}")
 
-        save_file(mel_tensors, str(FIXTURES_DIR / f"{name}.mel.safetensors"))
+        # Check the large data first: when it differs, `save_big` stops before any fixture of this
+        # audio is written, so the fixtures and the large data stay consistent.
+        save_big(big_tensors, out_dir / f"{name}.safetensors")
+        write_wav(FIXTURES_DIR / "audio" / f"{name}.wav", samples)
+        if mel_tensors:
+            save_file(mel_tensors, str(FIXTURES_DIR / f"{name}.mel.safetensors"))
         record = {
             "name": name,
             "audio_file": f"audio/{name}.wav",
@@ -458,7 +975,6 @@ def main() -> None:
             "transformers_commit": TRANSFORMERS_COMMIT,
         }
         (FIXTURES_DIR / f"{name}.json").write_text(sort_json(record), encoding="utf-8")
-        save_file(big_tensors, str(out_dir / f"{name}.safetensors"))
 
     (FIXTURES_DIR / "dither_check.json").write_text(sort_json(dither_checks), encoding="utf-8")
     print(f"fixtures: {FIXTURES_DIR}")

@@ -22,9 +22,22 @@ All files are 16 kHz, mono, 16 bit wav files in `audio/`.
 | `ja_verbatim_short.wav` | `ja` | verbatim | `ja_jp-1744__row_000641.wav` | 1 |
 | `en_clean_short.wav` | `en` | clean | `en_us-1671__row_000110.wav` | 1 |
 | `ja_verbatim_long.wav` | `ja` | verbatim | `ja_jp-1961__row_000592.wav`, then `ja_jp-1744__row_000641.wav` twice | 2 |
+| `es_clean_unsplit.wav` | `es` | clean | `es_419-1664__row_000265.wav`, then `es_419-1729__row_000047.wav` | 1 |
+| `zh_verbatim_over35.wav` | `zh` | verbatim | `cmn_hans_cn-1759__row_000709.wav`, then `cmn_hans_cn-1972__row_000562.wav` | 2 |
+| `en_verbatim_long.wav` | `en` | verbatim | `en_us-1852__row_000300.wav`, `en_us-1671__row_000110.wav`, then the same two clips again | 3 |
 
 `ja_verbatim_long.wav` is longer than 35 s, so the official processor splits it.
 The clip `ja_jp-1744__row_000641.wav` is repeated because there are only two Japanese clips.
+
+The other three audios check the splitting and the joining of chunk texts:
+
+- `es_clean_unsplit.wav` is 559680 samples (34.98 s): longer than 30 s but not longer than 35 s, so it is not split.
+- `zh_verbatim_over35.wav` is 560320 samples (35.02 s): 320 samples over 35 s, so it is split into 2 chunks.
+  It is also a language other than Japanese whose chunk texts are joined without spaces.
+- `en_verbatim_long.wav` is 1142400 samples (71.4 s) and is split into 3 chunks.
+  The clips are repeated because of the length needed.
+
+For these three audios, `text` and `batch_path_text` are equal.
 
 The clips are FLEURS test utterances that the model repository ships under `tests/audio/`.
 The model repository is licensed under Apache-2.0, and FLEURS is distributed under CC BY 4.0 (Google, "FLEURS: Few-shot Learning Evaluation of Universal Representations of Speech").
@@ -37,9 +50,36 @@ For each audio `<name>`:
 - `<name>.json`: the audio entry, the chunk spans (`start_sample`, `end_sample`, end exclusive, in samples of the audio), the dither seed of each chunk, the prompt token ids, the generated token ids (including the final `<|endoftext|>`), the text of each chunk and the final text.
   `batch_path_text` is the final text from the official batch path, in which all chunks are padded and decoded together; it is stored to show that it equals `text`.
 - `<name>.mel.safetensors`: the normalized mel features output by the official feature extractor, one tensor `chunk<c>.mel` per chunk.
+  This file does not exist for `es_clean_unsplit`, `zh_verbatim_over35` and `en_verbatim_long`; their mel features are in the large data (see below).
   The shape is (frames + 1, 128) and float32.
   The last row is zero, as in the official output.
   The dither of the official implementation is applied.
+
+`split_cases.json` and `audio/split_cases.wav` are the cases for the energy-based splitting of long audio.
+They need no weights.
+`audio/split_cases.wav` is the concatenation of synthetic 16 kHz mono 16 bit waveforms (random signs with a controlled amplitude, seeded in the script), one per case.
+In `split_cases.json`, each entry of `cases` has:
+
+- `name`;
+- `start_sample` and `num_samples`: the position of the waveform of the case in the wav;
+- the four settings `sampling_rate`, `max_audio_clip_s`, `overlap_chunk_second` and `min_energy_window_samples`;
+- `spans`: the chunks as `[start, end]` pairs (end exclusive) in samples of the waveform of the case.
+
+The spans are made by the official `CohereAsrFeatureExtractor._split_audio_chunks_energy` and `_find_split_point_energy` with the settings of the case, on the waveform divided by 32768 as float32.
+An audio of at most `max(0, max_audio_clip_s - overlap_chunk_second)` seconds is one chunk without calling the splitting function, as in the official `__call__`.
+The script checks, in float64, that the quietest window is the one the official code chose, and that wherever the energy decides the split (not the midpoint rule, not a tie at 0) the smallest and the second smallest mean squares differ by 1e-3 or more in relative terms.
+The cases cover 3 or more chunks, several windows with the energy 0, a search range not longer than the window (midpoint), an overlap equal to or larger than the chunk length, an overlap of 0 and a negative overlap, lengths of exactly and 1 sample over the chunk size and the early-path threshold, a quiet last window that the official code does not examine, and sizes that Python `round` rounds to even (4062.5 to 4062 and 4187.5 to 4188).
+The seconds are short binary fractions (0.5, 0.25, 0.0625 and so on) so that they are exact in a JSON round trip.
+
+`join_cases.json` holds the cases for joining the texts of the chunks.
+Each entry of `cases` has `name`, `method`, `language` (`null` for no language), `texts` (the texts of the chunks, not stripped) and `text` (the official result).
+
+- `method` is `decode`: the token rows are the official prompt (`apply_transcription_request(..., language=...)`, `<|unklang|>` for `null`), the tokens of the text and `<|endoftext|>`; `text` is the output of `processor.decode(..., skip_special_tokens=True, audio_chunk_index=...)`, and `texts` are the same rows decoded one by one with `tokenizer.decode(..., skip_special_tokens=True)` (so a text can differ from the text that was encoded).
+- `method` is `helpers`: the texts are stripped with `str.strip()`, then the official `_reassemble_chunk_texts` (separators `" "` and `""`) and `_is_chinese_or_japanese_script` are called directly, and the result is chosen by the last expression of `decode`.
+  These cases cover the edges of the rule for no language (half and half, no letters, Hangul, `ー` as a letter, `・` not a letter, halfwidth katakana, Han of the supplementary plane, Arabic vowel marks that are not letters) and white spaces (U+001C to U+001F, U+3000, U+00A0).
+
+`crates/speech-core/src/unicode_letters.rs` (outside this directory) is written by the same script: the ranges of code points whose `unicodedata.category` starts with `L`, from Unicode 15.0.
+The two json files and the wav can be regenerated without weights by `--cases-only` (see `tools/reference/README.md`).
 
 `frontend_reference.safetensors` holds small data for testing the mel front end without weights or large data.
 All tensors are float32.
@@ -75,6 +115,7 @@ The leading batch dimension of size 1 is removed.
 
 | Key | Shape | Meaning |
 | --- | --- | --- |
+| `mel` | (frames + 1, 128) | The normalized mel features of the chunk, as in `<name>.mel.safetensors`; present only for the audios that have no `<name>.mel.safetensors` in the repository (`es_clean_unsplit`, `zh_verbatim_over35` and `en_verbatim_long`) |
 | `dither.seed` | (1) int64 | Seed given to `torch.Generator.manual_seed` |
 | `dither.noise` | (samples) | The tensor returned by `torch.randn` for the dither of the chunk, captured while the official feature extractor ran (the dither added to the audio is `1e-5 * noise`) |
 | `encoder.subsampler` | (frames, 768) | Output of the subsampling module |
@@ -101,4 +142,4 @@ The leading batch dimension of size 1 is removed.
 
 ## Size
 
-The files in the repository total about 7.3 MB (7288 KiB by `du -sk`), within the 20 MB budget.
+The files in the repository total about 12.0 MB (12320 KiB by `du -sk fixtures`, including the 572 KB of `audio/split_cases.wav`), within the 20 MB budget.
