@@ -412,6 +412,14 @@ The whole prompt is processed in one forward pass (positions 0 to 5), and each f
   The byte tokens `<0x00>` to `<0xFF>` have ids 255 to 510.
 - `▁` is id 13764.
 
+The Rust implementation does only the decoding (token ids to text) by itself and does not use the `tokenizers` crate, which would pull in C dependencies (onig) by default.
+Encoding (text to ids) is not implemented, because the decoder prompt is built only by looking up the ids of special tokens.
+
+- Decoding steps: drop special tokens, map each id to its string, replace `▁` with a space, join `<0xNN>` byte tokens, concatenate everything, and remove one leading space.
+- ByteFallback: after special tokens are dropped, a run of consecutive `<0xNN>` tokens is handled as one group.
+  If the whole group is valid UTF-8, it becomes that string.
+  If any part is invalid, every byte of the group becomes its own U+FFFD (for example `E3 81 82 FF` gives four U+FFFD), as in the official tokenizer.
+
 ## Long audio
 
 The splitting is implemented in `CohereAsrFeatureExtractor`, not in the model.
@@ -613,6 +621,16 @@ They are outside the scope of the first release and their tensors are listed abo
   The Rust implementation re-implements the PyTorch procedure described in [Dither](#dither) (mt19937 plus Box-Muller) and does not aim for bit-exact noise.
   The mel features are accepted when, per chunk, the maximum element-wise absolute difference from the official features is at most 1e-3 and the mean over the valid frames is at most 1e-5.
   Measured on macOS with the re-implemented noise: the maximum difference is 7.4e-5 to 2.2e-4 and the mean is 3.4e-7 to 1.4e-6 over the four reference chunks (about the same with the official noise).
+- The decoder logits are accepted when, per chunk, the maximum element-wise absolute difference from the official logits over all steps and the whole vocabulary is at most 2e-4 and the mean is at most 1e-5.
+  The comparison uses teacher forcing: the official `decoder.generated_ids` are fed one token at a time through the same KV cache path as real generation.
+  Measured on macOS: the maximum difference is 1.2e-5 to 1.6e-5 and the mean is 1.4e-6 to 1.5e-6 over the four reference chunks.
+- Free-running greedy decoding matches the official token ids and text exactly for all four reference chunks.
+- The decoder receives only the valid frames of the encoder output (shape `(valid frames, 1024)`, after the 768 to 1024 bridge) and applies no mask in cross-attention.
+  Deferred: when several chunks are processed as a batch, cross-attention needs a mask for the padded frames.
+- Deferred to the work that connects M2 (the encoder) and M3 (the decoder):
+  - checking that the token ids and text still match when the Rust encoder output is the input;
+  - sharing parts that the decoder and the encoder duplicate, such as RMSNorm;
+  - tidying the test helpers duplicated between `tests/decoder.rs` and `tests/common/mod.rs`.
 
 ## GGUF file format
 
