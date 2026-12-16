@@ -1,0 +1,119 @@
+# Checks the real Nano weights on Windows and macOS: converts them to a GGUF, compares the final
+# texts of the six reference recordings with the official ones, and runs `speech transcribe`.
+#
+# It downloads about 0.9GB, so it does not run on every push. It starts on a manual run, when the
+# `model-check` label is added to a pull request, and on `v*` tag pushes.
+# `workflow_dispatch` only works for workflows on the default branch, so a pull request that is not
+# merged yet is checked with the label.
+name: Model check
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+  push:
+    tags: ["v*"]
+
+env:
+  CARGO_TERM_COLOR: always
+  MODEL_REPO: CohereLabs/cohere-transcribe-2.0-nano
+  MODEL_REVISION: 5c711e69110b7a9759876fe2e1ad4d831ab7bdc8
+
+permissions:
+  contents: read
+
+jobs:
+  model-check:
+    # On workflow_dispatch and tag pushes there is no label, so only pull_request is filtered.
+    if: github.event_name != 'pull_request' || github.event.label.name == 'model-check'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      # The toolchain version comes from rust-toolchain.toml.
+      - uses: Swatinem/rust-cache@v2
+
+      # Bash and the Rust binaries must see the same location. `pwd -W` prints the Windows path
+      # with forward slashes (D:/a/_temp) in Git Bash; on macOS it is not available and `pwd` is used.
+      - name: Set SPEECH_RS_DATA_DIR
+        run: |
+          base="$(cd "$RUNNER_TEMP" && { pwd -W 2>/dev/null || pwd; })"
+          echo "SPEECH_RS_DATA_DIR=$base/speech-rs" >> "$GITHUB_ENV"
+
+      - name: Cache the official model files
+        id: model-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/speech-rs/downloads
+          key: model-files-${{ env.MODEL_REVISION }}
+
+      # The files are checked even when they come from the cache.
+      - name: Download and verify the official model files
+        run: |
+          set -euo pipefail
+          dir="$SPEECH_RS_DATA_DIR/downloads/$MODEL_REVISION"
+          mkdir -p "$dir"
+
+          # macOS runners may lack sha256sum and Windows (Git Bash) has no guaranteed shasum,
+          # so use whichever exists.
+          sha256() {
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$1" | cut -d' ' -f1
+            else
+              shasum -a 256 "$1" | cut -d' ' -f1
+            fi
+          }
+
+          while read -r name expected; do
+            file="$dir/$name"
+            if [ ! -f "$file" ]; then
+              curl --fail --location --retry 3 --silent --show-error \
+                --output "$file" \
+                "https://huggingface.co/$MODEL_REPO/resolve/$MODEL_REVISION/$name"
+            fi
+            actual="$(sha256 "$file")"
+            if [ "$actual" != "$expected" ]; then
+              echo "SHA-256 mismatch for $name: expected $expected, got $actual" >&2
+              exit 1
+            fi
+            echo "ok $name"
+          done <<'LIST'
+          model.safetensors 4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14
+          config.json 257e3681520efc671c34dc065cb04efdb93cb0688ace7654ea2662e5ee506d95
+          processor_config.json c6b8badb39b4621af0348edf9c2fca088ff178d8b6e664933c5023ced493b773
+          generation_config.json 66f1c7bee7c16a0ec29b660a9c178693aa3aebc527b5b49491eae5485f947bf4
+          tokenizer.json e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5
+          LIST
+
+      - name: Build speech
+        run: cargo build --release -p speech-cli
+
+      - name: Convert to GGUF
+        run: |
+          set -euo pipefail
+          out="$SPEECH_RS_DATA_DIR/models/cohere-transcribe-2.0-nano/$MODEL_REVISION/gguf"
+          mkdir -p "$out"
+          ./target/release/speech convert \
+            "$SPEECH_RS_DATA_DIR/downloads/$MODEL_REVISION" \
+            -o "$out/model-f32.gguf"
+
+      - name: Compare the final texts with the official ones
+        env:
+          SPEECH_RS_REQUIRE_DATA: "1"
+        run: cargo test --release -p speech-cohere-transcribe2 --test transcribe_reference -- --nocapture
+
+      - name: Transcribe with speech
+        run: |
+          set -euo pipefail
+          gguf="$SPEECH_RS_DATA_DIR/models/cohere-transcribe-2.0-nano/$MODEL_REVISION/gguf/model-f32.gguf"
+          for f in en_clean_short.mp3 ja_verbatim_long.wav; do
+            echo "==> $f"
+            ./target/release/speech transcribe -m "$gguf" "fixtures/cohere-transcribe2/audio/$f"
+          done
