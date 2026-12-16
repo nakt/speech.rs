@@ -216,6 +216,28 @@ fn errors_name_the_path() {
     let err = format!("{:#}", load_audio(&empty16k).unwrap_err());
     assert!(err.contains("empty16k.wav"), "{err}");
 
+    // A PCM wav whose header gives a sampling rate of 0 Hz, written by hand because hound
+    // writes the rate it is given without checking it.
+    let rate0 = dir.path().join("rate0.wav");
+    let samples: Vec<u8> = (0..1600i16).flat_map(|s| s.to_le_bytes()).collect();
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + samples.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // channels
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // sampling rate
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // byte rate
+    bytes.extend_from_slice(&2u16.to_le_bytes()); // block align
+    bytes.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&samples);
+    std::fs::write(&rate0, bytes).unwrap();
+    let err = format!("{:#}", load_audio(&rate0).unwrap_err());
+    assert!(err.contains("rate0.wav"), "{err}");
+
     let missing = dir.path().join("missing.wav");
     let err = format!("{:#}", load_audio(&missing).unwrap_err());
     assert!(err.contains("missing.wav"), "{err}");

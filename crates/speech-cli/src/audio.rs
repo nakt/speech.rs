@@ -160,6 +160,9 @@ impl Converter {
     fn push(&mut self, rate: u32, mono: &[f32]) -> Result<()> {
         match self.rate {
             None => {
+                if rate == 0 {
+                    bail!("the sampling rate is 0 Hz");
+                }
                 self.rate = Some(rate);
                 if rate != TARGET_RATE {
                     let resampler = new_resampler(rate)?;
