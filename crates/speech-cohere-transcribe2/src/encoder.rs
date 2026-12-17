@@ -680,18 +680,36 @@ impl Encoder {
         valid_frames: usize,
         n_mels: usize,
     ) -> Result<EncoderTrace, EncoderError> {
+        self.forward_trace_with(mel, valid_frames, n_mels, &mut |_| {})
+    }
+
+    /// Like [`Self::forward_trace`], and calls `on_stage` with the name of each stage right
+    /// after it is computed: `subsampling`, `layer_0` and the following layers, `final_norm`
+    /// and `bridge`. The computation is the same as in [`Self::encode`].
+    #[doc(hidden)]
+    pub fn forward_trace_with(
+        &self,
+        mel: &[f32],
+        valid_frames: usize,
+        n_mels: usize,
+        on_stage: &mut dyn FnMut(&str),
+    ) -> Result<EncoderTrace, EncoderError> {
         let subsampler = self.subsample(mel, valid_frames, n_mels)?;
+        on_stage("subsampling");
         let frames = subsampler.dim(0)?;
         let head_dim = self.config.hidden_size / self.config.num_attention_heads;
         let rope = Rope::new(frames, head_dim, self.config.rope_theta)?;
         let mut x = subsampler.clone();
         let mut layers = Vec::with_capacity(self.blocks.len());
-        for block in &self.blocks {
+        for (i, block) in self.blocks.iter().enumerate() {
             x = block.forward(&x, &rope)?;
             layers.push(x.clone());
+            on_stage(&format!("layer_{i}"));
         }
         let out_norm = self.final_norm.forward(&x)?;
+        on_stage("final_norm");
         let bridge = self.bridge.forward(&out_norm)?;
+        on_stage("bridge");
         Ok(EncoderTrace {
             subsampler,
             layers,
