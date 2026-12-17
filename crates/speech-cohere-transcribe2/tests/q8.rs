@@ -19,9 +19,10 @@
 //! - x86_64 (on any OS, because the path of the Q8_0 kernel is chosen by the CPU and not by the
 //!   OS): a mismatch is allowed only when the official gap is below `X86_MAX_ALLOWED_GAP`
 //!   (0.05) and the Rust token is the official top 2, that is, a swap at a near tie. Any other
-//!   mismatch fails. The measured x86 mismatch was one such swap, with the official gap 0.0194
-//!   (`zh_verbatim_over35`, chunk 0, step 7), on both the 256-element and the 32-element
-//!   paths, so 0.05 is about 2.5 times the measured gap. On x86_64 the test also runs the free
+//!   mismatch fails. The first measured x86 mismatch was one such swap, with the official gap
+//!   0.0194 (`zh_verbatim_over35`, chunk 0, step 7), so 0.05 is about 2.5 times that gap; the
+//!   all-step comparison also found a swap at step 41 (gap 0.0018) of the same chunk, on both
+//!   the 256-element and the 32-element paths. On x86_64 the test also runs the free
 //!   greedy generation of each chunk and prints the Rust and official token counts of each
 //!   chunk and the character error rate of the final text of each audio against the official
 //!   text (printed, not judged).

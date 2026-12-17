@@ -692,7 +692,7 @@ They are outside the scope of the first release and their tensors are listed abo
     - macOS aarch64: no mismatch is allowed, which is the same as the greedy ids equalling the official ids.
     - x86_64, on any OS (the Q8_0 kernel path is chosen by the CPU, not by the OS): a mismatch is allowed only when the official gap is below 0.05 (`X86_MAX_ALLOWED_GAP`) and the Rust token is the official second choice, that is, a swap at a near tie.
       Any other mismatch fails.
-      Basis: the first mismatch of every measured x86 run was a swap to the second choice at step 7 of segment 0 of `zh_verbatim_over35`, at a gap of 0.0194 (the steps after it were not compared), so 0.05 is about 2.5 times that gap.
+      Basis: the first mismatch of every x86 run of pull request 9 was a swap to the second choice at step 7 of segment 0 of `zh_verbatim_over35`, at a gap of 0.0194, so 0.05 is about 2.5 times that gap; the all-step comparison below later found a second swap at step 41 (gap 0.0018), also inside the limit.
       The rule relies on the fixture having at most 3 steps with an official gap below 0.05 and none of them having EOS as the first or second choice, which `near_ties_in_the_fixture_are_few_and_do_not_involve_eos` in `tests/decoder_top2_fixture.rs` asserts; if that test fails after the fixture is regenerated, review this rule.
       On x86_64 the test also runs a free greedy generation of each segment and prints the Rust and official token counts and the character error rate of each audio's final text (printed, not judged).
     - other platforms: mismatches are printed and not judged (no measurement, no criterion).
@@ -711,10 +711,19 @@ They are outside the scope of the first release and their tensors are listed abo
     - The mismatch in every x86 run is step 7 of segment 0 of `zh_verbatim_over35`: the official gap is 0.0194, the Rust token 537 is the official second choice, and the official token is 4609.
       After it Rust produced 131 tokens and the official implementation 130.
       This mismatch is inside the allowed range.
-    - That comparison stopped at the first mismatch, so the steps after step 7 were not compared.
-      The comparison of all steps (current `tests/q8.rs`) has not run on x86 in CI yet; step 41 of that segment (official gap 0.0018) is not evaluated on x86.
-      This line is rewritten with the all-step result after the first `model-check` run of the current test.
-    - The CPU of the `model-check` Windows runner changes from run to run: Intel Xeon Platinum 8573C with AVX512-VNNI (the `model-check` run and `bench-windows` attempt 1) and AMD EPYC 9V74 (attempt 2); all chose the 256-element path.
+    - That comparison stopped at the first mismatch, so the steps after step 7 were not compared there.
+  - Measured on x86_64 with the all-step comparison (pull request 11: `model-check` run 50099812843, Windows runner AMD EPYC 9V45 with AVX512-VNNI):
+
+    | Run | Path | (a) mismatches, all allowed | (b) q8 | (b) f32 |
+    | --- | --- | --- | --- | --- |
+    | Windows, AMD EPYC 9V45, default | 256 elements (AVX512-VNNI) | 2 of 684 steps | 0.0490 % (5/10194), 53/56 | 0.0000 %, 56/56 |
+    | Windows, same CPU, `MISTRALRS_FORCE_AVX2=1` | 32 elements | 2 of 684 steps | 0.0687 % (7/10194), 51/56 | 0.0000 %, 56/56 |
+
+    - On both paths the two mismatches are in segment 0 of `zh_verbatim_over35`: step 7 (official gap 0.0194, Rust 537, official 4609) and step 41 (official gap 0.0018, Rust 13829, official 14662); in both the Rust token is the official second choice, so both are allowed and the judgement passed.
+      Step 61 (official gap 0.0236), the third step below 0.05, matched.
+    - The free greedy generation (printed, not judged) gave the official token counts in every segment except segment 0 of `zh_verbatim_over35` (131 against 130); the final texts equal the official ones except `zh_verbatim_over35` (character error rate 1.77 %, 2 of 113 characters), on both paths.
+    - In the same run, macOS gave no mismatch in 684 steps and q8 0.0294 % (3/10194), 54 of 56.
+    - The CPU of the `model-check` Windows runner changes from run to run: Intel Xeon Platinum 8573C with AVX512-VNNI (the pull request 9 `model-check` run and `bench-windows` attempt 1), AMD EPYC 9V74 (attempt 2) and AMD EPYC 9V45 (the pull request 11 `model-check` run); all chose the 256-element path.
       A runner without VNNI was not obtained, and the 32-element path was measured only with `MISTRALRS_FORCE_AVX2=1`.
       That variable changes only the stage of the quantized matrix product; f32 `gemm` and other operations still use the AVX512 instructions, so the result is not necessarily the same as on a real machine without VNNI.
     - With the same 256-element path, the Intel and AMD runners gave different (b) results (0.0490 % and 0.0687 %); the cause (for example the kernel choice per CPU) was not investigated.
@@ -727,14 +736,14 @@ They are outside the scope of the first release and their tensors are listed abo
   - Speed and memory are in [Performance](#performance).
   - The `model-check` workflow runs `tests/q8.rs` on Windows (the default path, and `MISTRALRS_FORCE_AVX2=1`) and on macOS, and judges (a) and (b).
     `SPEECH_RS_Q8_REPORT_ONLY=1` still makes the tests print without judging (the counts of segments, steps and outputs are still asserted); `bench-windows` runs q8 with it.
-  - If the judgement fails after merging on a CPU that was not measured (the Windows runner CPU changes per run; a machine without VNNI and a default build on AMD were not measured), do not pass it by re-running.
+  - If the judgement fails after merging on a CPU that was not measured (the Windows runner CPU changes per run; a machine without VNNI was not measured), do not pass it by re-running.
     Record the list of mismatches, report it, and confirm the criterion with the user first, because a re-run cannot tell a wrong criterion from a q8 defect.
   - Besides that, the weight-free CI test `small_model_q8_is_close_to_f32` (`tests/decoder.rs`) bounds the relative error between f32 and q8 by 10 %.
 - Step 41 of segment 0 of `zh_verbatim_over35` has a difference of only 0.0018 between the official first and second logits.
   With q8 the result can flip depending on how the rounding comes out: a one-ulp difference in the dither changes the q8 encoder output by 3 to 5 % (relative) through the rounding of the inputs of the `Q8_0` products, which is as large as the difference between q8 and f32.
   Before the dither fix below, this step was wrong in the release build.
   A simulation that quantizes the inputs in blocks of 256 (the path of x86 CPUs with VNNI, where candle uses 256-element blocks when k is a multiple of 256) was wrong at this step, and its FLEURS rate was 0.079 %.
-  On real x86 machines the first mismatch was at step 7 (gap 0.0194), not at step 41, on both the 256-element and the 32-element paths.
+  On real x86 machines the first mismatch was at step 7 (gap 0.0194), and with the all-step comparison step 41 also flipped to the second choice, on both the 256-element and the 32-element paths.
 - The Windows target-cpu rule: the distributed Windows .exe keeps the default `x86-64`; an `x86-64-v3` .exe is added only if, in two runs, the real-time factor of both f32 and q8 rises by 15 % or more.
   Two `bench-windows` runs compared the default build with an `x86-64-v3` build (median of 3 launches, ratio of v3 to default):
 
