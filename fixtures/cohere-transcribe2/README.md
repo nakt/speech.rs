@@ -124,6 +124,21 @@ The list of cases is `TOKENIZER_CASES` in the script.
 
 `python tools/reference/dump_reference.py --tokenizer-only` writes only these two files.
 
+`decoder_top2.json` holds, for every generation step of the six reference audios (10 chunks, 684 steps), the gap between the largest and the second largest official logit.
+It is made by `tools/bench/top2_gaps.py` from `decoder.logits` in the large data (see below), so that CI, which has no large data, can tell how close the official top two were at a step where a quantized model picks another token.
+
+```text
+uv run --project tools/bench python tools/bench/top2_gaps.py -o fixtures/cohere-transcribe2/decoder_top2.json
+```
+
+- `model_revision` and `transformers_commit`: the conditions of the large data it was made from.
+- `audios.<name>`: a list with one entry per chunk, in the order of `chunks` in `<name>.json`.
+  Each entry has three lists with one element per generation step (row `s` of `decoder.logits`):
+  - `gap`: the largest minus the second largest logit, computed in float32 and written as the float64 with the same value (reading it as f64 and narrowing to f32 gives the original value);
+  - `top1` and `top2`: the token ids of the largest and the second largest logit. A tie is resolved by the smaller id. `top1` equals `generated_ids` of `<name>.json`.
+
+`crates/speech-cohere-transcribe2/tests/decoder_top2_fixture.rs` checks the counts and `top1` without the large data, and checks every value against `decoder.logits` where the large data exists.
+
 ## Large data outside the repository
 
 Large data is written to `${SPEECH_RS_DATA_DIR:-~/.cache/speech-rs}/reference/cohere-transcribe2/<model revision>-<first 12 characters of the transformers commit>/<name>.safetensors`.

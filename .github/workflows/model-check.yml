@@ -1,5 +1,9 @@
 # Checks the real Nano weights on Windows and macOS: converts them to a GGUF, compares the final
 # texts of the six reference recordings with the official ones, and runs `speech transcribe`.
+# It also converts the weights to a q8 GGUF and runs `tests/q8.rs` with the FLEURS clips: twice on
+# Windows (default and MISTRALRS_FORCE_AVX2=1) and once on macOS. The q8 test only prints its
+# results here (SPEECH_RS_Q8_REPORT_ONLY=1) and does not judge them, because there is no accepted
+# x86 baseline for q8 yet and the macOS results are compared by hand before they are enforced.
 #
 # It downloads about 0.9GB, so it does not run on every push. It starts on a manual run, when the
 # `model-check` label is added to a pull request, and on `v*` tag pushes.
@@ -31,10 +35,22 @@ jobs:
       matrix:
         os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    # The q8 build and test runs add time to the conversion and the f32 checks.
+    timeout-minutes: 120
     defaults:
       run:
         shell: bash
     steps:
+      # The speed and the q8 results depend on the CPU, which differs between runs.
+      - name: Show the CPU of the runner
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Get-CimInstance Win32_Processor | Format-List Name, Manufacturer, NumberOfCores, NumberOfLogicalProcessors
+
+      - name: Show the CPU of the runner
+        if: runner.os != 'Windows'
+        run: sysctl -n machdep.cpu.brand_string
+
       - uses: actions/checkout@v4
 
       # The toolchain version comes from rust-toolchain.toml.
@@ -47,50 +63,12 @@ jobs:
           base="$(cd "$RUNNER_TEMP" && { pwd -W 2>/dev/null || pwd; })"
           echo "SPEECH_RS_DATA_DIR=$base/speech-rs" >> "$GITHUB_ENV"
 
-      - name: Cache the official model files
-        id: model-cache
-        uses: actions/cache@v4
+      # The official files and the FLEURS clips are downloaded and checked by the composite action.
+      - name: Fetch the official model files
+        uses: ./.github/actions/fetch-model
         with:
-          path: ${{ runner.temp }}/speech-rs/downloads
-          key: model-files-${{ env.MODEL_REVISION }}
-
-      # The files are checked even when they come from the cache.
-      - name: Download and verify the official model files
-        run: |
-          set -euo pipefail
-          dir="$SPEECH_RS_DATA_DIR/downloads/$MODEL_REVISION"
-          mkdir -p "$dir"
-
-          # macOS runners may lack sha256sum and Windows (Git Bash) has no guaranteed shasum,
-          # so use whichever exists.
-          sha256() {
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "$1" | cut -d' ' -f1
-            else
-              shasum -a 256 "$1" | cut -d' ' -f1
-            fi
-          }
-
-          while read -r name expected; do
-            file="$dir/$name"
-            if [ ! -f "$file" ]; then
-              curl --fail --location --retry 3 --silent --show-error \
-                --output "$file" \
-                "https://huggingface.co/$MODEL_REPO/resolve/$MODEL_REVISION/$name"
-            fi
-            actual="$(sha256 "$file")"
-            if [ "$actual" != "$expected" ]; then
-              echo "SHA-256 mismatch for $name: expected $expected, got $actual" >&2
-              exit 1
-            fi
-            echo "ok $name"
-          done <<'LIST'
-          model.safetensors 4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14
-          config.json 257e3681520efc671c34dc065cb04efdb93cb0688ace7654ea2662e5ee506d95
-          processor_config.json c6b8badb39b4621af0348edf9c2fca088ff178d8b6e664933c5023ced493b773
-          generation_config.json 66f1c7bee7c16a0ec29b660a9c178693aa3aebc527b5b49491eae5485f947bf4
-          tokenizer.json e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5
-          LIST
+          repo: ${{ env.MODEL_REPO }}
+          revision: ${{ env.MODEL_REVISION }}
 
       - name: Build speech
         run: cargo build --release -p speech-cli
@@ -103,6 +81,23 @@ jobs:
           ./target/release/speech convert \
             "$SPEECH_RS_DATA_DIR/downloads/$MODEL_REVISION" \
             -o "$out/model-f32.gguf"
+
+      - name: Convert to q8 GGUF and show the SHA-256 of both GGUF files
+        run: |
+          set -euo pipefail
+          out="$SPEECH_RS_DATA_DIR/models/cohere-transcribe-2.0-nano/$MODEL_REVISION/gguf"
+          ./target/release/speech convert \
+            "$SPEECH_RS_DATA_DIR/downloads/$MODEL_REVISION" \
+            --precision q8 \
+            -o "$out/model-q8_0.gguf"
+          # macOS runners may lack sha256sum, and Git Bash has no guaranteed shasum.
+          for f in model-f32.gguf model-q8_0.gguf; do
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$out/$f"
+            else
+              shasum -a 256 "$out/$f"
+            fi
+          done
 
       - name: Compare the final texts with the official ones
         env:
@@ -117,3 +112,41 @@ jobs:
             echo "==> $f"
             ./target/release/speech transcribe -m "$gguf" "fixtures/cohere-transcribe2/audio/$f"
           done
+
+      # The q8 results are only printed here (SPEECH_RS_Q8_REPORT_ONLY=1): there is no accepted
+      # x86 baseline yet, and the macOS results are checked by hand before they are enforced.
+      # The candle quantized matmul picks its path once per process, so the two Windows runs
+      # are separate processes. MISTRALRS_FORCE_AVX2=1 selects the 32-element path on a CPU
+      # with VNNI. The output is also written to a file and uploaded as an artifact.
+      - name: Run the q8 test (default path)
+        id: q8_default
+        env:
+          SPEECH_RS_REQUIRE_DATA: "1"
+          SPEECH_RS_Q8_REPORT_ONLY: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/q8-output"
+          cargo test --release -p speech-cohere-transcribe2 --test q8 -- --nocapture --test-threads=1 \
+            2>&1 | tee "$RUNNER_TEMP/q8-output/q8-default.txt"
+
+      - name: Run the q8 test (MISTRALRS_FORCE_AVX2=1)
+        # Runs even when the default q8 step failed, so that both paths are measured; it is skipped
+        # only when the default step itself did not run.
+        if: runner.os == 'Windows' && !cancelled() && steps.q8_default.conclusion != 'skipped'
+        env:
+          SPEECH_RS_REQUIRE_DATA: "1"
+          SPEECH_RS_Q8_REPORT_ONLY: "1"
+          MISTRALRS_FORCE_AVX2: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/q8-output"
+          cargo test --release -p speech-cohere-transcribe2 --test q8 -- --nocapture --test-threads=1 \
+            2>&1 | tee "$RUNNER_TEMP/q8-output/q8-force-avx2.txt"
+
+      - name: Upload the q8 test output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: q8-${{ runner.os }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/q8-output
+          if-no-files-found: warn

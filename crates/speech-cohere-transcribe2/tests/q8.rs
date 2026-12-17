@@ -3,19 +3,27 @@
 //! (a) The token ids of every chunk of the six reference audios must equal the official ids.
 //! This is judged on macOS aarch64 only, where the criterion was measured. On other platforms
 //! the mismatches (chunk, step, official top-two gap, Rust and official tokens) are printed but
-//! not judged; their criteria are decided in the second half of M5.
+//! not judged. The gap and the official top-two tokens come from the fixture
+//! `decoder_top2.json`, so (a) does not need the large reference data.
 //! (b) The character error rate of the q8 transcripts of the 56 FLEURS outputs (28 clips, two
 //! modes) against the official texts must be at most 0.25%. The same 56 outputs are also
 //! transcribed from the f32 GGUF and reported (not judged).
 //!
-//! Both tests need the q8 GGUF, the large reference data or the downloaded model; without them
-//! they print the reason and pass (they fail with `SPEECH_RS_REQUIRE_DATA=1`).
+//! Both tests need the q8 GGUF and the downloaded model (with `tests/samples.json`); without
+//! them they print the reason and pass (they fail with `SPEECH_RS_REQUIRE_DATA=1`).
 //!
-//! (b) has no platform condition, but like (a) it runs only where someone provides the data:
-//! no automated job runs this file with the weights yet (adding q8 to the model-check workflow
-//! is part of the second half of M5). Until then, the only automated q8 check on other
-//! platforms is the weight-free CI test `small_model_q8_is_close_to_f32` (`tests/decoder.rs`),
-//! which bounds the relative error between f32 and q8 by 10%.
+//! The CI workflow `model-check` runs this file on every OS with `SPEECH_RS_REQUIRE_DATA=1`
+//! and `SPEECH_RS_Q8_REPORT_ONLY=1`. With `SPEECH_RS_Q8_REPORT_ONLY=1` the tests print their
+//! results and do not judge them: neither the match of the token ids in (a) nor `MAX_CER` in
+//! (b) is asserted (the counts, 10 chunks and 56 outputs, still are, because they detect a
+//! wrong download). The criterion for x86 is not decided yet, so x86 runs only report. Without
+//! the variable, (a) is judged on macOS aarch64 only and (b) on every platform.
+//!
+//! On x86_64 each test starts by printing the detected instructions, `MISTRALRS_FORCE_AVX2`,
+//! and the level and the Q8_0 path that candle chooses from them.
+//! Run with `--test-threads=1` so that the outputs of the two tests do not mix.
+//! The q8 weight-free CI test `small_model_q8_is_close_to_f32` (`tests/decoder.rs`) bounds the
+//! relative error between f32 and q8 by 10%.
 
 mod common;
 
@@ -100,18 +108,64 @@ fn ids(v: &serde_json::Value) -> Vec<u32> {
         .collect()
 }
 
-/// Difference of the two largest values of one row of logits.
-fn top_two_gap(row: &[f32]) -> f32 {
-    let (mut first, mut second) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-    for &v in row {
-        if v > first {
-            second = first;
-            first = v;
-        } else if v > second {
-            second = v;
-        }
+/// True when `SPEECH_RS_Q8_REPORT_ONLY=1`: the tests print their results and do not judge them.
+fn report_only() -> bool {
+    std::env::var("SPEECH_RS_Q8_REPORT_ONLY").as_deref() == Ok("1")
+}
+
+/// Prints the x86 instructions, `MISTRALRS_FORCE_AVX2`, and the level and the Q8_0 path that
+/// candle 0.11.1 (`repack_x86.rs`) chooses from them. Does nothing on other architectures.
+///
+/// `level` is internal to candle, so the same rule is evaluated here (`MISTRALRS_FORCE_AVXVNNI`
+/// is not used by the workflow and is not part of this).
+fn print_cpu_path() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let avx2 = is_x86_feature_detected!("avx2");
+        let fma = is_x86_feature_detected!("fma");
+        let avx512f = is_x86_feature_detected!("avx512f");
+        let avx512_vnni = is_x86_feature_detected!("avx512vnni");
+        let avx_vnni = is_x86_feature_detected!("avxvnni");
+        let force_avx2 = std::env::var("MISTRALRS_FORCE_AVX2");
+        let forced = matches!(force_avx2.as_deref(), Ok(v) if v == "1");
+        let level = if !forced && avx512f && avx512_vnni {
+            "Avx512Vnni"
+        } else if !forced && avx_vnni && avx2 {
+            "AvxVnni"
+        } else if avx2 && fma {
+            "Avx2"
+        } else {
+            "none"
+        };
+        let path = match level {
+            "Avx512Vnni" | "AvxVnni" => "256-element (when k % 256 == 0 and n % 16 == 0, else 32)",
+            "Avx2" => "32-element",
+            _ => "not repacked",
+        };
+        println!(
+            "x86 cpu: avx2={avx2} fma={fma} avx512f={avx512f} avx512_vnni={avx512_vnni} \
+             avx_vnni={avx_vnni}; MISTRALRS_FORCE_AVX2={force_avx2:?}; level={level}; Q8_0 path: {path}"
+        );
     }
-    first - second
+}
+
+/// The official (gap between the top two logits, top-1 id, top-2 id) of every step of one chunk.
+struct OfficialTop2 {
+    gap: Vec<f64>,
+    top2: Vec<u32>,
+}
+
+fn official_top2(fixture: &serde_json::Value, audio: &str, chunk: usize) -> OfficialTop2 {
+    let entry = &fixture["audios"][audio][chunk];
+    OfficialTop2 {
+        gap: entry["gap"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_f64().unwrap())
+            .collect(),
+        top2: ids(&entry["top2"]),
+    }
 }
 
 #[test]
@@ -120,14 +174,14 @@ fn q8_token_ids_match_the_official_ids_on_all_reference_chunks() {
         eprintln!("skipped: the q8 GGUF is not available");
         return;
     };
-    let Some(large) = common::large_data_dir() else {
-        eprintln!("skipped: the large reference data is not available");
-        return;
-    };
+    print_cpu_path();
     let fixtures = common::fixtures_dir();
+    let top2_fixture: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixtures.join("decoder_top2.json")).unwrap())
+            .unwrap();
     let started = Instant::now();
     let mut failures = Vec::new();
-    let mut compared = 0;
+    let (mut compared, mut matched) = (0, 0);
     for audio in REFERENCE_AUDIOS {
         let meta: serde_json::Value =
             serde_json::from_slice(&std::fs::read(fixtures.join(format!("{audio}.json"))).unwrap())
@@ -143,6 +197,7 @@ fn q8_token_ids_match_the_official_ids_on_all_reference_chunks() {
             let generated = q8.generate(&wav[start..end], &prompt);
             compared += 1;
             if generated == expected {
+                matched += 1;
                 println!(
                     "q8 {audio} chunk {c}: {} tokens, ids match the official ids",
                     generated.len()
@@ -154,15 +209,15 @@ fn q8_token_ids_match_the_official_ids_on_all_reference_chunks() {
                 .zip(&expected)
                 .position(|(a, b)| a != b)
                 .unwrap_or(generated.len().min(expected.len()));
-            let (logits, shape) = common::read_f32_tensor(
-                &large.join(format!("{audio}.safetensors")),
-                &format!("chunk{c}.decoder.logits"),
-            );
-            let gap = (step < shape[0])
-                .then(|| top_two_gap(&logits[step * shape[1]..(step + 1) * shape[1]]));
+            let official = official_top2(&top2_fixture, audio, c);
+            let gap = official.gap.get(step);
+            let rust_is_official_top2 = generated
+                .get(step)
+                .map(|t| official.top2.get(step) == Some(t));
             let message = format!(
                 "{audio} chunk {c}: first differing step {step} (official gap between the top two logits: {gap:?}); \
-                 rust token {:?}, official token {:?}; rust {} tokens, official {} tokens",
+                 rust token {:?}, official token {:?}, rust token is the official top 2: \
+                 {rust_is_official_top2:?}; rust {} tokens, official {} tokens",
                 generated.get(step),
                 expected.get(step),
                 generated.len(),
@@ -173,14 +228,14 @@ fn q8_token_ids_match_the_official_ids_on_all_reference_chunks() {
         }
     }
     println!(
-        "q8 reference chunks: {compared} compared in {:?}",
+        "q8 reference chunks: {compared} compared, {matched} match the official ids, {:?}",
         started.elapsed()
     );
     assert_eq!(compared, 10);
-    // The exact-match criterion was measured on macOS aarch64 only (agreement A6); the criteria
-    // of other platforms are decided in the second half of M5, so there the mismatches above
-    // are only printed.
-    if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+    if report_only() {
+        println!("q8 reference chunks: SPEECH_RS_Q8_REPORT_ONLY=1, the match is not judged");
+    } else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        // The exact-match criterion was measured on macOS aarch64 only (agreement A6).
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     } else if !failures.is_empty() {
         println!(
@@ -281,6 +336,7 @@ fn q8_fleurs_character_error_rate_against_the_official_texts() {
         eprintln!("skipped: the q8 GGUF is not available");
         return;
     };
+    print_cpu_path();
     let Some(f32_path) = common::gguf_path() else {
         eprintln!("skipped: the f32 GGUF is not available");
         return;
@@ -298,6 +354,14 @@ fn q8_fleurs_character_error_rate_against_the_official_texts() {
     }
     let (errors, total, exact) = evaluate("q8", q8, &cases);
     let rate = errors as f64 / total as f64;
+    if report_only() {
+        println!(
+            "q8 character error rate {:.4}% ({errors} / {total}, {exact} of 56 exact): \
+             SPEECH_RS_Q8_REPORT_ONLY=1, not judged",
+            100.0 * rate
+        );
+        return;
+    }
     assert!(
         rate <= MAX_CER,
         "q8 character error rate {:.4}% exceeds {:.2}% ({errors} / {total}, {exact} of 56 exact)",

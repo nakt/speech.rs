@@ -1,0 +1,223 @@
+# Measures the speed of two Windows builds of the speech.rs bench example on the same runner: the
+# default build and a build for x86-64-v3 (`-C target-cpu=x86-64-v3`). It prints the real-time
+# ratio of both, and the results of `transcribe_reference` and `tests/q8.rs` for the x86-64-v3 build.
+# This workflow only measures. Whether the x86-64-v3 build is worth shipping is decided from the
+# results of two runs, not here.
+#
+# It downloads about 0.9GB and runs for a long time, so it does not run on every push. It starts on
+# a manual run and when the `bench` label is added to a pull request. `workflow_dispatch` only works
+# for workflows on the default branch, so a pull request that is not merged yet is run with the label.
+#
+# Conditions (see tools/bench/README.md): the thread count is the default (RAYON_NUM_THREADS is not
+# set), one launch is one warmup and one measured pass (`--passes 1`), and the two builds alternate
+# for 3 launches each, for f32 and for q8.
+name: Bench on Windows
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+
+env:
+  CARGO_TERM_COLOR: always
+  MODEL_REPO: CohereLabs/cohere-transcribe-2.0-nano
+  MODEL_REVISION: 5c711e69110b7a9759876fe2e1ad4d831ab7bdc8
+  # `.cargo/config.toml` sets `+crt-static` for this target. The environment variable replaces that
+  # setting, so `+crt-static` is repeated here. `dumpbin` shows whether it took effect.
+  V3_RUSTFLAGS: -C target-feature=+crt-static -C target-cpu=x86-64-v3
+
+permissions:
+  contents: read
+
+jobs:
+  bench-windows:
+    # On workflow_dispatch there is no label, so only pull_request is filtered.
+    if: github.event_name != 'pull_request' || github.event.label.name == 'bench'
+    runs-on: windows-latest
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The speed depends on the CPU, which differs between runs.
+      - name: Show the CPU of the runner
+        shell: pwsh
+        run: Get-CimInstance Win32_Processor | Format-List Name, Manufacturer, NumberOfCores, NumberOfLogicalProcessors
+
+      - uses: actions/checkout@v4
+
+      # The toolchain version comes from rust-toolchain.toml.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-directories: target-v3
+
+      # Bash and the Rust binaries must see the same location. `pwd -W` prints the Windows path
+      # with forward slashes (D:/a/_temp) in Git Bash.
+      - name: Set SPEECH_RS_DATA_DIR
+        run: |
+          base="$(cd "$RUNNER_TEMP" && { pwd -W 2>/dev/null || pwd; })"
+          echo "SPEECH_RS_DATA_DIR=$base/speech-rs" >> "$GITHUB_ENV"
+          echo "BENCH_OUT=$base/bench-output" >> "$GITHUB_ENV"
+
+      - name: Fetch the official model files
+        uses: ./.github/actions/fetch-model
+        with:
+          repo: ${{ env.MODEL_REPO }}
+          revision: ${{ env.MODEL_REVISION }}
+
+      - name: Build speech and the bench example (default)
+        id: build_default
+        run: |
+          cargo build --release -p speech-cli
+          cargo build --release -p speech-cohere-transcribe2 --example bench
+
+      - name: Convert to GGUF (f32 and q8)
+        id: convert
+        run: |
+          set -euo pipefail
+          out="$SPEECH_RS_DATA_DIR/models/cohere-transcribe-2.0-nano/$MODEL_REVISION/gguf"
+          mkdir -p "$out" "$BENCH_OUT"
+          ./target/release/speech convert \
+            "$SPEECH_RS_DATA_DIR/downloads/$MODEL_REVISION" \
+            -o "$out/model-f32.gguf"
+          ./target/release/speech convert \
+            "$SPEECH_RS_DATA_DIR/downloads/$MODEL_REVISION" \
+            --precision q8 \
+            -o "$out/model-q8_0.gguf"
+          for f in model-f32.gguf model-q8_0.gguf; do
+            sha256sum "$out/$f"
+          done
+
+      - name: Build the bench example (x86-64-v3)
+        id: build_v3
+        if: ${{ !cancelled() && steps.build_default.outcome == 'success' }}
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: ${{ env.V3_RUSTFLAGS }}
+        run: cargo build --release --target-dir target-v3 -p speech-cohere-transcribe2 --example bench
+
+      # The two .exe files must not need the Visual C++ runtime DLLs: the default build is checked
+      # for `+crt-static` of `.cargo/config.toml`, the x86-64-v3 build for the flags set above.
+      - name: Show the DLLs that the bench executables need
+        id: dumpbin
+        if: ${{ !cancelled() && steps.build_v3.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$BENCH_OUT"
+          vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+          vs="$("$vswhere" -latest -products '*' \
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | tr -d '\r')"
+          dumpbin="$(ls -d "$(cygpath -u "$vs")"/VC/Tools/MSVC/*/bin/Hostx64/x64/dumpbin.exe | sort -V | tail -1)"
+          echo "dumpbin: $dumpbin"
+          bad=0
+          for build in "default:target/release/examples/bench.exe" "x86-64-v3:target-v3/release/examples/bench.exe"; do
+            name="${build%%:*}"
+            exe="${build#*:}"
+            echo "==> $name ($exe)"
+            "$dumpbin" -dependents "$exe" | tee "$BENCH_OUT/dumpbin-$name.txt"
+            if grep -iE '^[[:space:]]*(VCRUNTIME|MSVCP)[^[:space:]]*\.dll' "$BENCH_OUT/dumpbin-$name.txt"; then
+              echo "::error::$name needs the Visual C++ runtime DLLs"
+              bad=1
+            fi
+          done
+          exit "$bad"
+
+      # Needs only the FLEURS clips, so a failed dumpbin check does not skip the measurement.
+      - name: Make the manifest
+        id: manifest
+        if: ${{ !cancelled() && steps.convert.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$BENCH_OUT"
+          python tools/bench/manifest.py -o "$BENCH_OUT/manifest.json"
+
+      # RAYON_NUM_THREADS is not set. One launch is the warmup and one measured pass. The builds
+      # alternate (default, x86-64-v3) for 3 launches, first for f32, then for q8, so that a
+      # change in the load of the runner does not fall on one build only.
+      - name: Measure both builds
+        id: measure
+        if: ${{ !cancelled() && steps.convert.outcome == 'success' && steps.build_v3.outcome == 'success' && steps.manifest.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          gguf="$SPEECH_RS_DATA_DIR/models/cohere-transcribe-2.0-nano/$MODEL_REVISION/gguf"
+          unset RAYON_NUM_THREADS
+          for precision in f32 q8_0; do
+            for i in 1 2 3; do
+              echo "==> default $precision launch $i"
+              ./target/release/examples/bench.exe \
+                --model "$gguf/model-$precision.gguf" --manifest "$BENCH_OUT/manifest.json" \
+                --passes 1 -o "$BENCH_OUT/bench-default-$precision-$i.json"
+              echo "==> x86-64-v3 $precision launch $i"
+              ./target-v3/release/examples/bench.exe \
+                --model "$gguf/model-$precision.gguf" --manifest "$BENCH_OUT/manifest.json" \
+                --passes 1 -o "$BENCH_OUT/bench-x86-64-v3-$precision-$i.json"
+            done
+          done
+
+      # Uses the result files that exist, so that the table also shows a measurement that stopped
+      # in the middle.
+      - name: Compare the two builds
+        if: ${{ !cancelled() && steps.manifest.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          args=()
+          for precision in f32 q8_0; do
+            for i in 1 2 3; do
+              for build in default x86-64-v3; do
+                f="$BENCH_OUT/bench-$build-$precision-$i.json"
+                if [ -f "$f" ]; then
+                  args+=(--run "$build" "$precision" "$f")
+                fi
+              done
+            done
+          done
+          if [ "${#args[@]}" -eq 0 ]; then
+            echo "no result files"
+            exit 1
+          fi
+          python tools/bench/compare_builds.py --manifest "$BENCH_OUT/manifest.json" \
+            --baseline default --output-json "$BENCH_OUT/compare.json" "${args[@]}" \
+            | tee "$BENCH_OUT/compare.txt"
+          { echo '```'; cat "$BENCH_OUT/compare.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      # A mismatch with the official texts does not stop the job: the result (passed or failed)
+      # is printed and written to the summary.
+      - name: Compare the final texts with the official ones (x86-64-v3)
+        if: ${{ !cancelled() && steps.convert.outcome == 'success' }}
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: ${{ env.V3_RUSTFLAGS }}
+          SPEECH_RS_REQUIRE_DATA: "1"
+        run: |
+          mkdir -p "$BENCH_OUT"
+          set +e
+          cargo test --release --target-dir target-v3 -p speech-cohere-transcribe2 \
+            --test transcribe_reference -- --nocapture 2>&1 | tee "$BENCH_OUT/transcribe-reference-v3.txt"
+          status="${PIPESTATUS[0]}"
+          set -e
+          if [ "$status" -eq 0 ]; then
+            result="PASSED"
+          else
+            result="FAILED (exit code $status)"
+          fi
+          echo "transcribe_reference with x86-64-v3: $result" | tee -a "$BENCH_OUT/transcribe-reference-v3.txt"
+          echo "transcribe_reference with x86-64-v3: $result" >> "$GITHUB_STEP_SUMMARY"
+
+      # The q8 results are only printed (SPEECH_RS_Q8_REPORT_ONLY=1), on the default path of the CPU.
+      - name: Run the q8 test (x86-64-v3)
+        if: ${{ !cancelled() && steps.convert.outcome == 'success' }}
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: ${{ env.V3_RUSTFLAGS }}
+          SPEECH_RS_REQUIRE_DATA: "1"
+          SPEECH_RS_Q8_REPORT_ONLY: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p "$BENCH_OUT"
+          cargo test --release --target-dir target-v3 -p speech-cohere-transcribe2 --test q8 \
+            -- --nocapture --test-threads=1 2>&1 | tee "$BENCH_OUT/q8-v3.txt"
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-windows-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bench-output
+          if-no-files-found: warn
