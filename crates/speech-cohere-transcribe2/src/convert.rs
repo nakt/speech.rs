@@ -4,6 +4,8 @@ use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use candle_core::quantized::{GgmlDType, QTensor};
+use candle_core::{Device, Tensor};
 use half::{bf16, f16};
 use safetensors::tensor::Metadata;
 use safetensors::{Dtype, SafeTensorError};
@@ -26,13 +28,71 @@ pub enum Precision {
     /// 32-bit floating point. Used to check agreement with the official implementation.
     #[default]
     F32,
+    /// GGML Q8_0 for the linear-layer weights and the token embedding, f32 for everything else.
+    ///
+    /// See [`is_q8_0_tensor`] for the tensors that are quantized.
+    Q8_0,
 }
 
 impl Precision {
     fn as_str(self) -> &'static str {
         match self {
             Precision::F32 => "f32",
+            Precision::Q8_0 => "q8_0",
         }
+    }
+}
+
+/// Tells whether a tensor of the official model is written as Q8_0 in a q8 conversion.
+///
+/// These are the 2-D weights of the linear layers of the encoder and the decoder, and the token
+/// embedding (shared with the output projection). Convolution weights, norms, biases, BatchNorm
+/// values, `aux_ctc.*` and `preprocessor.featurizer.*` stay f32.
+/// The rank is checked separately: only a 2-D tensor is quantized.
+#[doc(hidden)]
+pub fn is_q8_0_tensor(name: &str) -> bool {
+    let parts: Vec<&str> = name.split('.').collect();
+    let is_index = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match parts.as_slice() {
+        ["encoder", "pre_encode", "out", "weight"] => true,
+        [
+            "encoder",
+            "layers",
+            i,
+            "feed_forward1" | "feed_forward2",
+            p,
+            "weight",
+        ] => is_index(i) && matches!(*p, "gate_proj" | "up_proj" | "down_proj"),
+        ["encoder", "layers", i, "self_attn", p, "weight"] => {
+            is_index(i) && matches!(*p, "linear_q" | "linear_k" | "linear_v" | "linear_out")
+        }
+        ["transf_decoder", "_decoder", "encoder_bridge", "weight"] => true,
+        [
+            "transf_decoder",
+            "_decoder",
+            "layers",
+            i,
+            "self_attention" | "cross_attention",
+            p,
+            "weight",
+        ] => is_index(i) && matches!(*p, "q_proj" | "k_proj" | "v_proj" | "o_proj"),
+        [
+            "transf_decoder",
+            "_decoder",
+            "layers",
+            i,
+            "ffn",
+            p,
+            "weight",
+        ] => is_index(i) && matches!(*p, "gate_proj" | "up_proj" | "down_proj"),
+        [
+            "transf_decoder",
+            "_decoder",
+            "embedding",
+            "token_embedding",
+            "weight",
+        ] => true,
+        _ => false,
     }
 }
 
@@ -55,6 +115,16 @@ pub enum ConvertError {
     },
     #[error("tensor `{name}` has {dims} dimensions, but GGUF readers support at most 4")]
     TooManyDims { name: String, dims: usize },
+    #[error(
+        "tensor `{name}` with shape {shape:?} cannot be Q8_0: \
+         its last dimension is not a multiple of 32"
+    )]
+    Q8Shape { name: String, shape: Vec<usize> },
+    #[error("failed to quantize tensor `{name}`: {source}")]
+    Quantize {
+        name: String,
+        source: candle_core::Error,
+    },
 }
 
 /// Size limit of the safetensors header, the same as the `safetensors` crate.
@@ -65,8 +135,12 @@ const GGUF_VERSION: u32 = 2;
 /// GGUF value type codes of the metadata values this module writes.
 const GGUF_TYPE_U32: u32 = 4;
 const GGUF_TYPE_STRING: u32 = 8;
-/// GGUF tensor type code of f32.
+/// GGUF tensor type codes of f32 and Q8_0 (the GGML type numbers).
 const GGUF_DTYPE_F32: u32 = 0;
+const GGUF_DTYPE_Q8_0: u32 = 8;
+/// Elements per Q8_0 block, and bytes per block (an f16 scale and 32 int8 values).
+const Q8_0_BLOCK_ELEMS: usize = 32;
+const Q8_0_BLOCK_BYTES: usize = 34;
 /// Largest rank that the GGUF reader of candle accepts.
 const GGUF_MAX_DIMS: usize = 4;
 
@@ -133,15 +207,30 @@ struct TensorEntry {
     shape: Vec<usize>,
     /// Number of elements.
     numel: usize,
+    /// Whether the tensor is written as Q8_0 (otherwise f32).
+    q8_0: bool,
     /// Byte range of the data in the input file.
     start: u64,
     len: usize,
 }
 
 impl TensorEntry {
-    /// Size of the data in the output (f32).
+    /// Size of the data in the output.
     fn out_len(&self) -> usize {
-        self.numel * 4
+        if self.q8_0 {
+            self.numel / Q8_0_BLOCK_ELEMS * Q8_0_BLOCK_BYTES
+        } else {
+            self.numel * 4
+        }
+    }
+
+    /// GGUF tensor type code in the output.
+    fn gguf_dtype(&self) -> u32 {
+        if self.q8_0 {
+            GGUF_DTYPE_Q8_0
+        } else {
+            GGUF_DTYPE_F32
+        }
     }
 }
 
@@ -203,7 +292,7 @@ fn write_gguf_header<W: Write>(
         for &dim in tensor.shape.iter().rev() {
             w.write_all(&(dim as u64).to_le_bytes())?;
         }
-        w.write_all(&GGUF_DTYPE_F32.to_le_bytes())?;
+        w.write_all(&tensor.gguf_dtype().to_le_bytes())?;
         w.write_all(&(offset as u64).to_le_bytes())?;
         offset += tensor.out_len() + padding(tensor.out_len());
     }
@@ -215,7 +304,8 @@ fn write_gguf_header<W: Write>(
 ///
 /// Checks that the header is within the size limit and that every tensor range lies in the file
 /// and matches its dtype and shape, so a truncated file fails before anything is written.
-fn read_entries(path: &Path) -> Result<Vec<TensorEntry>, ConvertError> {
+/// With [`Precision::Q8_0`], also checks the shape of every tensor that becomes Q8_0.
+fn read_entries(path: &Path, precision: Precision) -> Result<Vec<TensorEntry>, ConvertError> {
     let io = |source| ConvertError::Io {
         path: path.to_path_buf(),
         source,
@@ -258,6 +348,13 @@ fn read_entries(path: &Path) -> Result<Vec<TensorEntry>, ConvertError> {
                 dims: info.shape.len(),
             });
         }
+        let q8_0 = precision == Precision::Q8_0 && info.shape.len() == 2 && is_q8_0_tensor(&name);
+        if q8_0 && info.shape[1] % Q8_0_BLOCK_ELEMS != 0 {
+            return Err(ConvertError::Q8Shape {
+                name,
+                shape: info.shape.clone(),
+            });
+        }
         let (start, end) = info.data_offsets;
         entries.push(TensorEntry {
             dtype: info.dtype,
@@ -268,12 +365,24 @@ fn read_entries(path: &Path) -> Result<Vec<TensorEntry>, ConvertError> {
                 info.shape.clone()
             },
             numel: info.shape.iter().product(),
+            q8_0,
             start: data_start + start as u64,
             len: end - start,
             name,
         });
     }
     Ok(entries)
+}
+
+/// Quantizes the values of a tensor to Q8_0 and returns the bytes that go to the file.
+fn quantize_q8_0(entry: &TensorEntry, values: Vec<f32>) -> Result<Vec<u8>, ConvertError> {
+    let fail = |source| ConvertError::Quantize {
+        name: entry.name.clone(),
+        source,
+    };
+    let tensor = Tensor::from_vec(values, entry.shape.clone(), &Device::Cpu).map_err(fail)?;
+    let q = QTensor::quantize(&tensor, GgmlDType::Q8_0).map_err(fail)?;
+    Ok(q.data().map_err(fail)?.into_owned())
 }
 
 /// Writes the GGUF file to `path`, converting one tensor at a time.
@@ -307,10 +416,15 @@ fn write_gguf(
                 source,
             })?;
         let values = to_f32(&entry.name, entry.dtype, &raw)?;
-        let mut out = Vec::with_capacity(entry.out_len());
-        for value in values {
-            out.extend_from_slice(&value.to_le_bytes());
-        }
+        let out = if entry.q8_0 {
+            quantize_q8_0(entry, values)?
+        } else {
+            let mut out = Vec::with_capacity(entry.out_len());
+            for value in values {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            out
+        };
         writer.write_all(&out).map_err(io)?;
         writer
             .write_all(&vec![0u8; padding(out.len())])
@@ -332,7 +446,9 @@ fn temp_path(output: &Path) -> PathBuf {
 ///
 /// Reads `model.safetensors`, `config.json`, `processor_config.json`,
 /// `generation_config.json` and `tokenizer.json`.
-/// Every floating-point tensor is written as f32 under its official name.
+/// Every floating-point tensor is written under its official name, as f32, except that
+/// [`Precision::Q8_0`] writes the tensors selected by [`is_q8_0_tensor`] as Q8_0.
+/// A Q8_0 tensor whose last dimension is not a multiple of 32 stops the conversion.
 /// A rank-0 (scalar) tensor is written with shape `[1]`, because GGUF cannot hold scalars.
 /// Tensors whose name ends in `num_batches_tracked` and whose dtype is I64 are skipped.
 /// Any other tensor that is not floating point stops the conversion,
@@ -353,7 +469,7 @@ pub fn convert_to_gguf(
     let tokenizer = read_json_text(&model_dir.join("tokenizer.json"))?;
 
     let weights_path = model_dir.join("model.safetensors");
-    let entries = read_entries(&weights_path)?;
+    let entries = read_entries(&weights_path, precision)?;
     let mut weights = File::open(&weights_path).map_err(|source| ConvertError::Io {
         path: weights_path.clone(),
         source,

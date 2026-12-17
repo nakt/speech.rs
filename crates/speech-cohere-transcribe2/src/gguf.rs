@@ -8,8 +8,10 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
+use std::sync::Arc;
 
 use candle_core::quantized::gguf_file::{Content, Value};
+use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
 use candle_core::{Device, Tensor};
 
 /// `general.architecture` of the file.
@@ -48,16 +50,27 @@ pub enum GgufError {
     UnsupportedModelType { found: String },
     #[error("tensor `{0}` is not in the file")]
     MissingTensor(String),
+    #[error("tensor `{name}` has unsupported type {dtype} (only F32 and Q8_0 are read)")]
+    UnsupportedTensorType { name: String, dtype: String },
+}
+
+/// A tensor as stored in the file: f32 values, or quantized blocks kept as they are.
+enum Stored {
+    F32(Tensor),
+    Quantized(Arc<QTensor>),
 }
 
 /// A GGUF file produced by the converter, read into memory.
 pub struct GgufModel {
     metadata: HashMap<String, Value>,
-    tensors: HashMap<String, Tensor>,
+    tensors: HashMap<String, Stored>,
 }
 
 impl GgufModel {
-    /// Reads every tensor (dequantized to f32) and the metadata, on the CPU.
+    /// Reads every tensor and the metadata, on the CPU.
+    ///
+    /// F32 tensors are held as f32 `Tensor`s and Q8_0 tensors stay quantized.
+    /// Any other tensor type is an error.
     ///
     /// The model type and format version are checked before any tensor is read.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, GgufError> {
@@ -97,9 +110,23 @@ impl GgufModel {
         }
         let device = Device::Cpu;
         let mut tensors = HashMap::new();
-        for name in content.tensor_infos.keys() {
-            let qtensor = content.tensor(&mut reader, name, &device)?;
-            tensors.insert(name.clone(), qtensor.dequantize(&device)?);
+        for (name, info) in &content.tensor_infos {
+            let stored = match info.ggml_dtype {
+                GgmlDType::F32 => {
+                    let qtensor = content.tensor(&mut reader, name, &device)?;
+                    Stored::F32(qtensor.dequantize(&device)?)
+                }
+                GgmlDType::Q8_0 => {
+                    Stored::Quantized(Arc::new(content.tensor(&mut reader, name, &device)?))
+                }
+                other => {
+                    return Err(GgufError::UnsupportedTensorType {
+                        name: name.clone(),
+                        dtype: format!("{other:?}"),
+                    });
+                }
+            };
+            tensors.insert(name.clone(), stored);
         }
         let model = Self {
             metadata: content.metadata,
@@ -137,11 +164,47 @@ impl GgufModel {
         }
     }
 
-    /// Returns a tensor by its official safetensors name.
-    pub fn tensor(&self, name: &str) -> Result<&Tensor, GgufError> {
+    fn stored(&self, name: &str) -> Result<&Stored, GgufError> {
         self.tensors
             .get(name)
             .ok_or_else(|| GgufError::MissingTensor(name.to_string()))
+    }
+
+    /// Returns a tensor by its official safetensors name, as f32.
+    ///
+    /// A Q8_0 tensor is dequantized on each call.
+    pub fn tensor(&self, name: &str) -> Result<Tensor, GgufError> {
+        match self.stored(name)? {
+            Stored::F32(t) => Ok(t.clone()),
+            Stored::Quantized(q) => Ok(q.dequantize(&Device::Cpu)?),
+        }
+    }
+
+    /// Returns a matrix product operand for a 2-D weight, by its official safetensors name.
+    ///
+    /// An F32 tensor gives an f32 product and a Q8_0 tensor gives a product on the quantized
+    /// blocks. The weight has shape `[out, in]`, so the product is `x @ weight^T`.
+    pub fn qmatmul(&self, name: &str) -> Result<QMatMul, GgufError> {
+        match self.stored(name)? {
+            Stored::F32(t) => Ok(QMatMul::Tensor(t.clone())),
+            Stored::Quantized(q) => Ok(QMatMul::from_arc(q.clone())?),
+        }
+    }
+
+    /// Returns the quantized tensor for a Q8_0 tensor, and `None` for an F32 tensor.
+    pub fn qtensor(&self, name: &str) -> Result<Option<Arc<QTensor>>, GgufError> {
+        match self.stored(name)? {
+            Stored::F32(_) => Ok(None),
+            Stored::Quantized(q) => Ok(Some(q.clone())),
+        }
+    }
+
+    /// Returns the type of a tensor as stored in the file.
+    pub fn tensor_dtype(&self, name: &str) -> Result<GgmlDType, GgufError> {
+        match self.stored(name)? {
+            Stored::F32(_) => Ok(GgmlDType::F32),
+            Stored::Quantized(q) => Ok(q.dtype()),
+        }
     }
 
     /// Names of all tensors in the file.

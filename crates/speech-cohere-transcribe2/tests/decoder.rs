@@ -8,8 +8,9 @@ use candle_core::{Device, Tensor};
 use safetensors::{Dtype, SafeTensors};
 use speech_cohere_transcribe2::gguf::{KEY_CONFIG_JSON, KEY_TOKENIZER_JSON};
 use speech_cohere_transcribe2::{
-    Decoder, DecoderConfig, DecoderError, GenerationConfig, GgufModel, Language, Tokenizer,
-    TranscriptMode, build_prompt,
+    Decoder, DecoderConfig, DecoderError, Encoder, GenerationConfig, GgufModel, Language,
+    Precision, Tokenizer, TranscriptMode, build_prompt, configs_from_gguf, convert_to_gguf,
+    log_mel_spectrogram,
 };
 
 const AUDIOS: [&str; 3] = ["ja_verbatim_short", "en_clean_short", "ja_verbatim_long"];
@@ -17,6 +18,7 @@ const MODEL_SUBDIR: &str = "models/cohere-transcribe-2.0-nano/5c711e69110b7a9759
 const MAX_TOLERANCE: f32 = 2e-4;
 const MEAN_TOLERANCE: f64 = 1e-5;
 const PREFIX: &str = "transf_decoder._decoder.";
+const Q8_MODEL_SUBDIR: &str = "models/cohere-transcribe-2.0-nano/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8/gguf/model-q8_0.gguf";
 
 const NANO_CONFIG: &str = r#"{
   "decoder_config": {
@@ -640,4 +642,449 @@ fn greedy_generation_matches_the_official_tokens_and_text() {
         }
     }
     assert_eq!(compared, 4);
+}
+
+// ---- Send + Sync ----
+
+#[test]
+fn decoder_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Decoder>();
+}
+
+// ---- small model through the converter, f32 and q8 ----
+
+/// Sizes of the small model. Every input dimension of a linear layer is a multiple of 32 and
+/// below 256, so the quantized product takes the same path on every CPU.
+const SMALL_HIDDEN: usize = 32;
+const SMALL_HEADS: usize = 2;
+const SMALL_ENCODER_FF: usize = 64;
+const SMALL_CONV_KERNEL: usize = 5;
+const SMALL_CHANNELS: usize = 8;
+const SMALL_MELS: usize = 32;
+const SMALL_VOCAB: usize = 64;
+
+struct NamedTensor {
+    name: String,
+    shape: Vec<usize>,
+    data: Vec<u8>,
+}
+
+struct SmallModel {
+    rng: Lcg,
+    tensors: Vec<NamedTensor>,
+}
+
+impl SmallModel {
+    fn random(&mut self, name: &str, shape: &[usize], scale: f32) {
+        let n: usize = shape.iter().product();
+        let data = (0..n)
+            .flat_map(|_| (self.rng.next() * scale).to_le_bytes())
+            .collect();
+        self.push(name, shape, data);
+    }
+
+    fn constant(&mut self, name: &str, shape: &[usize], value: f32) {
+        let n: usize = shape.iter().product();
+        let data = (0..n).flat_map(|_| value.to_le_bytes()).collect();
+        self.push(name, shape, data);
+    }
+
+    fn push(&mut self, name: &str, shape: &[usize], data: Vec<u8>) {
+        self.tensors.push(NamedTensor {
+            name: name.to_string(),
+            shape: shape.to_vec(),
+            data,
+        });
+    }
+
+    /// A linear weight of shape (out, input) with values of the scale `1 / sqrt(input)`.
+    fn linear(&mut self, name: &str, out: usize, input: usize) {
+        self.random(name, &[out, input], 2.0 / (input as f32).sqrt());
+    }
+}
+
+fn small_model_dir(dir: &Path) {
+    let h = SMALL_HIDDEN;
+    let c = SMALL_CHANNELS;
+    let mut m = SmallModel {
+        rng: Lcg(7),
+        tensors: Vec::new(),
+    };
+    // Subsampling: three halvings of 32 mel bins leave a width of 4.
+    let width = SMALL_MELS / 8;
+    for (index, shape) in [
+        (0, vec![c, 1, 3, 3]),
+        (2, vec![c, 1, 3, 3]),
+        (3, vec![c, c, 1, 1]),
+        (5, vec![c, 1, 3, 3]),
+        (6, vec![c, c, 1, 1]),
+    ] {
+        m.random(
+            &format!("encoder.pre_encode.conv.{index}.weight"),
+            &shape,
+            0.8,
+        );
+        m.random(&format!("encoder.pre_encode.conv.{index}.bias"), &[c], 0.2);
+    }
+    m.linear("encoder.pre_encode.out.weight", h, c * width);
+    m.random("encoder.pre_encode.out.bias", &[h], 0.2);
+    let head_dim = h / SMALL_HEADS;
+    for i in 0..2 {
+        let p = format!("encoder.layers.{i}");
+        for norm in [
+            "norm_feed_forward1",
+            "norm_feed_forward2",
+            "norm_self_att",
+            "norm_conv",
+        ] {
+            m.constant(&format!("{p}.{norm}.weight"), &[h], 1.0);
+        }
+        for ff in ["feed_forward1", "feed_forward2"] {
+            m.linear(&format!("{p}.{ff}.gate_proj.weight"), SMALL_ENCODER_FF, h);
+            m.random(
+                &format!("{p}.{ff}.gate_proj.bias"),
+                &[SMALL_ENCODER_FF],
+                0.2,
+            );
+            m.linear(&format!("{p}.{ff}.up_proj.weight"), SMALL_ENCODER_FF, h);
+            m.random(&format!("{p}.{ff}.up_proj.bias"), &[SMALL_ENCODER_FF], 0.2);
+            m.linear(&format!("{p}.{ff}.down_proj.weight"), h, SMALL_ENCODER_FF);
+            m.random(&format!("{p}.{ff}.down_proj.bias"), &[h], 0.2);
+        }
+        for proj in ["linear_q", "linear_k", "linear_v", "linear_out"] {
+            m.linear(&format!("{p}.self_attn.{proj}.weight"), h, h);
+        }
+        m.random(&format!("{p}.self_attn.linear_out.bias"), &[h], 0.2);
+        m.constant(&format!("{p}.self_attn.q_norm.weight"), &[head_dim], 1.0);
+        m.constant(&format!("{p}.self_attn.k_norm.weight"), &[head_dim], 1.0);
+        m.random(
+            &format!("{p}.conv.pointwise_conv1.weight"),
+            &[2 * h, h, 1],
+            0.4,
+        );
+        m.random(&format!("{p}.conv.pointwise_conv1.bias"), &[2 * h], 0.2);
+        m.random(
+            &format!("{p}.conv.depthwise_conv.weight"),
+            &[h, 1, SMALL_CONV_KERNEL],
+            0.8,
+        );
+        m.random(&format!("{p}.conv.depthwise_conv.bias"), &[h], 0.2);
+        m.random(&format!("{p}.conv.pointwise_conv2.weight"), &[h, h, 1], 0.4);
+        m.random(&format!("{p}.conv.pointwise_conv2.bias"), &[h], 0.2);
+        m.constant(&format!("{p}.conv.batch_norm.weight"), &[h], 1.0);
+        m.random(&format!("{p}.conv.batch_norm.bias"), &[h], 0.2);
+        m.random(&format!("{p}.conv.batch_norm.running_mean"), &[h], 0.2);
+        m.constant(&format!("{p}.conv.batch_norm.running_var"), &[h], 1.0);
+    }
+    m.constant("encoder.final_norm.weight", &[h], 1.0);
+
+    // The decoder.
+    let dc = small_decoder_config();
+    let (dh, hd) = (dc.hidden_size, dc.head_dim);
+    let q_dim = dc.num_attention_heads * hd;
+    let kv_dim = dc.num_key_value_heads * hd;
+    m.linear("transf_decoder._decoder.encoder_bridge.weight", dh, h);
+    m.linear(
+        &format!("{PREFIX}embedding.token_embedding.weight"),
+        dc.vocab_size,
+        dh,
+    );
+    m.constant(&format!("{PREFIX}final_norm.weight"), &[dh], 1.0);
+    for i in 0..dc.num_hidden_layers {
+        let p = format!("{PREFIX}layers.{i}.");
+        for (name, kv) in [("self_attention", kv_dim), ("cross_attention", q_dim)] {
+            m.linear(&format!("{p}{name}.q_proj.weight"), q_dim, dh);
+            m.linear(&format!("{p}{name}.k_proj.weight"), kv, dh);
+            m.linear(&format!("{p}{name}.v_proj.weight"), kv, dh);
+            m.linear(&format!("{p}{name}.o_proj.weight"), dh, q_dim);
+            m.constant(&format!("{p}{name}.q_norm.weight"), &[hd], 1.0);
+            m.constant(&format!("{p}{name}.k_norm.weight"), &[hd], 1.0);
+        }
+        for n in ["self_norm", "cross_norm", "ffn_norm"] {
+            m.constant(&format!("{p}{n}.weight"), &[dh], 1.0);
+        }
+        let f = dc.intermediate_size;
+        m.linear(&format!("{p}ffn.gate_proj.weight"), f, dh);
+        m.linear(&format!("{p}ffn.up_proj.weight"), f, dh);
+        m.linear(&format!("{p}ffn.down_proj.weight"), dh, f);
+    }
+
+    let views: HashMap<String, safetensors::tensor::TensorView> = m
+        .tensors
+        .iter()
+        .map(|t| {
+            (
+                t.name.clone(),
+                safetensors::tensor::TensorView::new(Dtype::F32, t.shape.clone(), &t.data).unwrap(),
+            )
+        })
+        .collect();
+    safetensors::serialize_to_file(views, None, &dir.join("model.safetensors")).unwrap();
+
+    let config = serde_json::json!({
+        "encoder_config": {
+            "hidden_act": "silu",
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+            "attention_bias": false,
+            "mlp_bias": true,
+            "convolution_bias": true,
+            "hidden_size": h,
+            "num_attention_heads": SMALL_HEADS,
+            "num_hidden_layers": 2,
+            "intermediate_size": SMALL_ENCODER_FF,
+            "rms_norm_eps": 1e-6,
+            "conv_kernel_size": SMALL_CONV_KERNEL,
+            "subsampling_factor": 8,
+            "subsampling_conv_channels": c,
+            "subsampling_conv_kernel_size": 3,
+            "subsampling_conv_stride": 2,
+            "num_mel_bins": SMALL_MELS
+        },
+        "decoder_config": {
+            "vocab_size": dc.vocab_size,
+            "hidden_size": dc.hidden_size,
+            "num_hidden_layers": dc.num_hidden_layers,
+            "num_attention_heads": dc.num_attention_heads,
+            "num_key_value_heads": dc.num_key_value_heads,
+            "head_dim": dc.head_dim,
+            "intermediate_size": dc.intermediate_size,
+            "hidden_act": "silu",
+            "rms_norm_eps": dc.rms_norm_eps,
+            "rope_parameters": {"rope_type": "default", "rope_theta": dc.rope_theta},
+            "attention_bias": false,
+            "mlp_bias": false
+        }
+    });
+    std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    let processor = serde_json::json!({
+        "feature_extractor": {
+            "sampling_rate": 16000, "n_fft": 512, "win_length": 400, "hop_length": 160,
+            "feature_size": SMALL_MELS, "preemphasis": 0.97, "dither": 0.0
+        }
+    });
+    std::fs::write(dir.join("processor_config.json"), processor.to_string()).unwrap();
+    std::fs::write(
+        dir.join("generation_config.json"),
+        r#"{"max_length": 12, "eos_token_id": 3, "decoder_start_token_id": 1}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("tokenizer.json"), r#"{"model": {"type": "BPE"}}"#).unwrap();
+}
+
+fn small_decoder_config() -> DecoderConfig {
+    DecoderConfig {
+        vocab_size: SMALL_VOCAB,
+        hidden_size: 32,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 8,
+        intermediate_size: 64,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10000.0,
+    }
+}
+
+/// sqrt(sum((a - b)^2)) / sqrt(sum(a^2))
+fn relative_error(reference: &Tensor, other: &Tensor) -> f64 {
+    assert_eq!(reference.dims(), other.dims());
+    let a = reference.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+    let b = other.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+    assert!(a.iter().chain(&b).all(|v| v.is_finite()));
+    let diff: f64 = a
+        .iter()
+        .zip(&b)
+        .map(|(x, y)| ((x - y) as f64).powi(2))
+        .sum();
+    let norm: f64 = a.iter().map(|x| (*x as f64).powi(2)).sum();
+    (diff / norm).sqrt()
+}
+
+#[test]
+fn small_model_q8_is_close_to_f32() {
+    let dir = tempfile::tempdir().unwrap();
+    small_model_dir(dir.path());
+    let f32_path = dir.path().join("model-f32.gguf");
+    let q8_path = dir.path().join("model-q8_0.gguf");
+    convert_to_gguf(dir.path(), &f32_path, Precision::F32).unwrap();
+    convert_to_gguf(dir.path(), &q8_path, Precision::Q8_0).unwrap();
+    let f32_model = GgufModel::open(&f32_path).unwrap();
+    let q8_model = GgufModel::open(&q8_path).unwrap();
+
+    // The q8 file keeps the linear weights and the embedding quantized.
+    use candle_core::quantized::GgmlDType;
+    for name in [
+        "encoder.pre_encode.out.weight",
+        "encoder.layers.1.self_attn.linear_q.weight",
+        "transf_decoder._decoder.encoder_bridge.weight",
+        "transf_decoder._decoder.embedding.token_embedding.weight",
+        "transf_decoder._decoder.layers.0.cross_attention.k_proj.weight",
+    ] {
+        assert_eq!(
+            q8_model.tensor_dtype(name).unwrap(),
+            GgmlDType::Q8_0,
+            "{name}"
+        );
+        assert_eq!(
+            f32_model.tensor_dtype(name).unwrap(),
+            GgmlDType::F32,
+            "{name}"
+        );
+    }
+    for name in [
+        "encoder.layers.0.conv.pointwise_conv1.weight",
+        "encoder.pre_encode.conv.3.weight",
+    ] {
+        assert_eq!(
+            q8_model.tensor_dtype(name).unwrap(),
+            GgmlDType::F32,
+            "{name}"
+        );
+    }
+
+    let (encoder_config, _) = configs_from_gguf(&f32_model).unwrap();
+    let encoder_f32 = Encoder::from_gguf(&f32_model, &encoder_config).unwrap();
+    let encoder_q8 = Encoder::from_gguf(&q8_model, &encoder_config).unwrap();
+    let decoder_f32 = Decoder::from_gguf(&f32_model).unwrap();
+    let decoder_q8 = Decoder::from_gguf(&q8_model).unwrap();
+
+    // 40 valid frames and one extra row give 5 encoder frames.
+    let valid_frames = 40;
+    let mut rng = Lcg(99);
+    let mel: Vec<f32> = (0..(valid_frames + 1) * SMALL_MELS)
+        .map(|_| rng.next() * 4.0)
+        .collect();
+    let out_f32 = encoder_f32.encode(&mel, valid_frames, SMALL_MELS).unwrap();
+    let out_q8 = encoder_q8.encode(&mel, valid_frames, SMALL_MELS).unwrap();
+    assert_eq!(out_f32.dims(), &[5, 32]);
+    let encoder_error = relative_error(&out_f32, &out_q8);
+    println!("small model encoder relative error: {encoder_error:e}");
+    assert!(encoder_error > 0.0, "q8 gave exactly the f32 values");
+    assert!(
+        encoder_error <= 0.10,
+        "encoder relative error {encoder_error}"
+    );
+
+    // The decoder logits for the same encoder output and tokens.
+    let tokens = [1u32, 5, 9, 2, 40];
+    let logits = |decoder: &Decoder, encoder_output: &Tensor| {
+        let mut state = decoder.start(encoder_output).unwrap();
+        decoder.forward(&mut state, &tokens).unwrap()
+    };
+    let logits_f32 = logits(&decoder_f32, &out_f32);
+    let logits_q8 = logits(&decoder_q8, &out_f32);
+    assert_eq!(logits_f32.dims(), &[5, SMALL_VOCAB]);
+    let decoder_error = relative_error(&logits_f32, &logits_q8);
+    println!("small model decoder relative error: {decoder_error:e}");
+    assert!(decoder_error > 0.0, "q8 gave exactly the f32 values");
+    assert!(
+        decoder_error <= 0.10,
+        "decoder relative error {decoder_error}"
+    );
+
+    // The whole chain from the q8 encoder, and generation to the end.
+    let chain_error = relative_error(&logits_f32, &logits(&decoder_q8, &out_q8));
+    println!("small model chain relative error: {chain_error:e}");
+    assert!(chain_error <= 0.10, "chain relative error {chain_error}");
+    let generation = GenerationConfig::from_gguf(&q8_model).unwrap();
+    let generated = decoder_q8
+        .generate(
+            &out_q8,
+            &[generation.decoder_start_token_id],
+            generation.max_length,
+            generation.eos_token_id,
+        )
+        .unwrap();
+    assert!(!generated.is_empty() && generated.len() < generation.max_length);
+    assert!(generated.iter().all(|&id| (id as usize) < SMALL_VOCAB));
+
+    // The f32 file gives the same logits as building the decoder from the tensors directly.
+    let direct =
+        Decoder::from_tensors(small_decoder_config(), |name| f32_model.tensor(name).ok()).unwrap();
+    assert_eq!(
+        rows(&logits(&direct, &out_f32)),
+        rows(&logits_f32),
+        "f32 GGUF and direct tensors differ"
+    );
+}
+
+// ---- q8 GGUF of the Nano model (needs the q8 GGUF and the fixtures) ----
+
+fn q8_gguf_path() -> Option<PathBuf> {
+    let base = match std::env::var_os("SPEECH_RS_DATA_DIR") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => home_dir()?.join(".cache/speech-rs"),
+    };
+    let path = base.join(Q8_MODEL_SUBDIR);
+    if !path.is_file() && std::env::var("SPEECH_RS_REQUIRE_DATA").as_deref() == Ok("1") {
+        panic!(
+            "SPEECH_RS_REQUIRE_DATA=1 but the q8 GGUF is missing ({})",
+            path.display()
+        );
+    }
+    path.is_file().then_some(path)
+}
+
+#[test]
+fn q8_gguf_generates_text_for_ja_verbatim_short() {
+    let Some(path) = q8_gguf_path() else {
+        eprintln!("skipped: the q8 GGUF is not available");
+        return;
+    };
+    let model = GgufModel::open(&path).unwrap();
+    let (encoder_config, mel_config) = configs_from_gguf(&model).unwrap();
+    let encoder = Encoder::from_gguf(&model, &encoder_config).unwrap();
+    let decoder = Decoder::from_gguf(&model).unwrap();
+    let generation = GenerationConfig::from_gguf(&model).unwrap();
+    let tokenizer = Tokenizer::from_json(model.string(KEY_TOKENIZER_JSON).unwrap()).unwrap();
+
+    let audio = "ja_verbatim_short";
+    let dir = common::fixtures_dir();
+    let meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join(format!("{audio}.json"))).unwrap()).unwrap();
+    let wav =
+        speech_core::read_wav_16k_mono(dir.join(meta["audio_file"].as_str().unwrap())).unwrap();
+    let chunk = &meta["chunks"][0];
+    let start = chunk["start_sample"].as_u64().unwrap() as usize;
+    let end = chunk["end_sample"].as_u64().unwrap() as usize;
+    let features = log_mel_spectrogram(&wav[start..end], &mel_config).unwrap();
+    let encoded = encoder.encode_features(&features).unwrap();
+    let prompt = build_prompt(
+        &tokenizer,
+        generation.decoder_start_token_id,
+        Some(Language::from_code(meta["language"].as_str().unwrap()).unwrap()),
+        meta["mode"].as_str().unwrap().parse().unwrap(),
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let generated = decoder
+        .generate(
+            &encoded,
+            &prompt,
+            generation.max_length,
+            generation.eos_token_id,
+        )
+        .unwrap();
+    assert_eq!(generated.last(), Some(&generation.eos_token_id));
+    let all: Vec<u32> = prompt
+        .iter()
+        .copied()
+        .chain(generated.iter().copied())
+        .collect();
+    let text = tokenizer.decode(&all).unwrap().trim().to_string();
+    let expected: Vec<u64> = chunk["generated_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_u64().unwrap())
+        .collect();
+    let ids: Vec<u64> = generated.iter().map(|&x| x as u64).collect();
+    println!(
+        "q8 {audio}: {} tokens in {:?}, ids match the official ids: {}, text: {text}",
+        generated.len(),
+        started.elapsed(),
+        ids == expected
+    );
+    println!("official text: {}", chunk["text"].as_str().unwrap());
 }

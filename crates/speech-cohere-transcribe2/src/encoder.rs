@@ -5,7 +5,8 @@
 //! convolution masks. Computing only the valid frames gives the same values as the
 //! official implementation on the valid frames.
 
-use candle_core::{D, Device, Tensor};
+use candle_core::quantized::QMatMul;
+use candle_core::{D, Device, Module, Tensor};
 use thiserror::Error;
 
 use crate::config::EncoderConfig;
@@ -98,6 +99,55 @@ fn load(model: &GgufModel, name: &str, shape: &[usize]) -> Result<Tensor, Encode
     Ok(tensor.clone())
 }
 
+/// The right-hand side of a linear layer: an f32 weight kept in the layout of its matrix
+/// product, or a quantized weight multiplied as quantized blocks.
+///
+/// The f32 case runs the same `matmul` as before the quantized weights were supported.
+pub(crate) enum Matrix {
+    /// The transposed weight, (in, out).
+    F32(Tensor),
+    /// A Q8_0 weight of shape (out, in).
+    Quantized(QMatMul),
+}
+
+impl Matrix {
+    /// `x @ weight^T` for `x` of shape (rows, in) or (batch, rows, in).
+    pub(crate) fn forward(&self, x: &Tensor) -> Result<Tensor, candle_core::Error> {
+        match self {
+            Self::F32(weight_t) => x.matmul(weight_t),
+            Self::Quantized(weight) => weight.forward(&x.contiguous()?),
+        }
+    }
+}
+
+/// Loads a 2-D weight of shape `shape` (out, in) as a [`Matrix`].
+///
+/// A Q8_0 tensor stays quantized. An f32 tensor is transposed, and copied into a contiguous
+/// tensor when `contiguous` is set.
+fn load_matrix(
+    model: &GgufModel,
+    name: &str,
+    shape: &[usize],
+    contiguous: bool,
+) -> Result<Matrix, EncoderError> {
+    if let Some(quantized) = model.qtensor(name)? {
+        if quantized.shape().dims() != shape {
+            return Err(EncoderError::Shape {
+                name: name.to_string(),
+                expected: shape.to_vec(),
+                found: quantized.shape().dims().to_vec(),
+            });
+        }
+        return Ok(Matrix::Quantized(model.qmatmul(name)?));
+    }
+    let weight_t = load(model, name, shape)?.t()?;
+    Ok(Matrix::F32(if contiguous {
+        weight_t.contiguous()?
+    } else {
+        weight_t
+    }))
+}
+
 struct Conv2d {
     weight: Tensor,
     bias: Tensor,
@@ -119,7 +169,7 @@ struct Subsampler {
     pointwise1: Conv2d,
     depthwise2: Conv2d,
     pointwise2: Conv2d,
-    out_weight: Tensor,
+    out: Matrix,
     out_bias: Tensor,
 }
 
@@ -155,10 +205,11 @@ impl Subsampler {
             pointwise1: conv(3, &[c, c, 1, 1], 1, false)?,
             depthwise2: conv(5, &[c, 1, k, k], c, true)?,
             pointwise2: conv(6, &[c, c, 1, 1], 1, false)?,
-            out_weight: load(
+            out: load_matrix(
                 model,
                 "encoder.pre_encode.out.weight",
                 &[config.hidden_size, c * width],
+                false,
             )?,
             out_bias: load(model, "encoder.pre_encode.out.bias", &[config.hidden_size])?,
         })
@@ -182,16 +233,14 @@ impl Subsampler {
             .transpose(0, 1)?
             .contiguous()?
             .reshape((frames, channels * width))?;
-        x.matmul(&self.out_weight.t()?)?
-            .broadcast_add(&self.out_bias)
+        self.out.forward(&x)?.broadcast_add(&self.out_bias)
     }
 }
 
 const BATCH_NORM_EPS: f64 = 1e-5;
 
 struct Linear {
-    /// Transposed weight, (in, out), contiguous.
-    weight_t: Tensor,
+    weight: Matrix,
     bias: Option<Tensor>,
 }
 
@@ -203,9 +252,8 @@ impl Linear {
         input: usize,
         bias: bool,
     ) -> Result<Self, EncoderError> {
-        let weight = load(model, &format!("{prefix}.weight"), &[out, input])?;
         Ok(Self {
-            weight_t: weight.t()?.contiguous()?,
+            weight: load_matrix(model, &format!("{prefix}.weight"), &[out, input], true)?,
             bias: if bias {
                 Some(load(model, &format!("{prefix}.bias"), &[out])?)
             } else {
@@ -223,14 +271,14 @@ impl Linear {
     ) -> Result<Self, EncoderError> {
         let weight = load(model, &format!("{prefix}.weight"), &[out, input, 1])?;
         Ok(Self {
-            weight_t: weight.reshape((out, input))?.t()?.contiguous()?,
+            weight: Matrix::F32(weight.reshape((out, input))?.t()?.contiguous()?),
             bias: Some(load(model, &format!("{prefix}.bias"), &[out])?),
         })
     }
 
     /// `x` is (frames, in).
     fn forward(&self, x: &Tensor) -> Result<Tensor, candle_core::Error> {
-        let y = x.matmul(&self.weight_t)?;
+        let y = self.weight.forward(x)?;
         match &self.bias {
             Some(bias) => y.broadcast_add(bias),
             None => Ok(y),
@@ -547,8 +595,8 @@ pub struct Encoder {
     subsampler: Subsampler,
     blocks: Vec<Block>,
     final_norm: RmsNorm,
-    /// Transposed `transf_decoder._decoder.encoder_bridge.weight`, (hidden, bridge size).
-    bridge_t: Tensor,
+    /// `transf_decoder._decoder.encoder_bridge.weight`, (bridge size, hidden).
+    bridge: Matrix,
 }
 
 const BRIDGE_NAME: &str = "transf_decoder._decoder.encoder_bridge.weight";
@@ -564,14 +612,18 @@ impl Encoder {
         let blocks = (0..config.num_hidden_layers)
             .map(|i| Block::load(model, i, config))
             .collect::<Result<Vec<_>, _>>()?;
-        let bridge = model.tensor(BRIDGE_NAME)?;
-        if bridge.rank() != 2 || bridge.dims()[1] != config.hidden_size {
+        let bridge_dims = match model.qtensor(BRIDGE_NAME)? {
+            Some(quantized) => quantized.shape().dims().to_vec(),
+            None => model.tensor(BRIDGE_NAME)?.dims().to_vec(),
+        };
+        if bridge_dims.len() != 2 || bridge_dims[1] != config.hidden_size {
             return Err(EncoderError::Shape {
                 name: BRIDGE_NAME.to_string(),
                 expected: vec![0, config.hidden_size],
-                found: bridge.dims().to_vec(),
+                found: bridge_dims,
             });
         }
+        let bridge = load_matrix(model, BRIDGE_NAME, &bridge_dims, true)?;
         Ok(Self {
             config: config.clone(),
             subsampler: Subsampler::load(model, config)?,
@@ -582,7 +634,7 @@ impl Encoder {
                 config.hidden_size,
                 config.rms_norm_eps,
             )?,
-            bridge_t: bridge.t()?.contiguous()?,
+            bridge,
         })
     }
 
@@ -639,7 +691,7 @@ impl Encoder {
             layers.push(x.clone());
         }
         let out_norm = self.final_norm.forward(&x)?;
-        let bridge = out_norm.matmul(&self.bridge_t)?;
+        let bridge = self.bridge.forward(&out_norm)?;
         Ok(EncoderTrace {
             subsampler,
             layers,

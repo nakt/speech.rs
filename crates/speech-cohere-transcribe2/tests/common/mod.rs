@@ -13,6 +13,8 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os(var).map(PathBuf::from)
 }
 
+const MODEL_DIR_RELATIVE: &str =
+    "models/cohere-transcribe-2.0-nano/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8";
 const GGUF_RELATIVE: &str = "models/cohere-transcribe-2.0-nano/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8/gguf/model-f32.gguf";
 
 /// Base directory of the large data (`SPEECH_RS_DATA_DIR`, else `~/.cache/speech-rs`).
@@ -53,6 +55,26 @@ pub fn gguf_path() -> Option<PathBuf> {
     let path = data_base_dir().map(|b| b.join(GGUF_RELATIVE));
     let found = path.clone().filter(|p| p.is_file());
     require_or_none(found, path)
+}
+
+/// Path of the converted q8 GGUF of the Nano model, or `None` if it is missing.
+///
+/// Panics instead of returning `None` when `SPEECH_RS_REQUIRE_DATA=1`.
+pub fn q8_gguf_path() -> Option<PathBuf> {
+    let path = data_base_dir().map(|b| b.join(MODEL_DIR_RELATIVE).join("gguf/model-q8_0.gguf"));
+    let found = path.clone().filter(|p| p.is_file());
+    require_or_none(found, path)
+}
+
+/// Directory of the downloaded model (with `tests/samples.json`), or `None` if it is missing.
+///
+/// Panics instead of returning `None` when `SPEECH_RS_REQUIRE_DATA=1`.
+pub fn model_dir() -> Option<PathBuf> {
+    let dir = data_base_dir().map(|b| b.join(MODEL_DIR_RELATIVE));
+    let found = dir
+        .clone()
+        .filter(|d| d.join("tests/samples.json").is_file());
+    require_or_none(found, dir)
 }
 
 /// Directory of the small reference data in the repository.
