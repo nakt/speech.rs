@@ -46,6 +46,7 @@ cargo build --release -p speech-cli
 
 The binary is `target/release/speech` (`speech.exe` on Windows).
 Windows builds are also attached to [GitHub Releases](https://github.com/nakt/speech.rs/releases) for tagged versions.
+The Windows `.exe` is built for the default x86-64 target, and no x86-64-v3 `.exe` is distributed because it was at most 3.1 % faster in two measurements.
 
 ## Usage
 
@@ -126,6 +127,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `transcribe_samples(&[f32], &options)` takes samples already in memory.
 Decoding mp3 and m4a and resampling are done in `speech-cli`, not in the library.
 
+## Performance
+
+Measured on an Apple M3 (macOS, CPU only, 4 threads) with 31 audios (28 FLEURS clips and three longer reference audios) in verbatim mode.
+RTFx is the audio seconds divided by the transcription seconds (larger is faster), and the peak RSS is the maximum resident set size of the whole process.
+The two tables below were measured in different time windows, so their values differ (for example speech.rs q8 is 22.0 in the first and 20.6 in the second) and must not be compared with each other.
+
+Five implementations, measured in the same time window (speech.rs at commit `455ac20`, before pull request 10):
+
+| Implementation | RTFx | Peak RSS (GiB) |
+| --- | ---: | ---: |
+| official transformers float32 | 18.18 | 4.76 |
+| speech.cpp F32 | 10.01 | 2.00 |
+| speech.cpp Q8_0 | 22.51 | 0.76 |
+| speech.rs f32 | 12.90 | 3.04 |
+| speech.rs q8_0 | 21.96 | 3.07 |
+
+speech.rs before and after pull request 10 (the changes to memory use and speed), measured one after the other:
+
+| Implementation | Build | RTFx | Peak RSS (GiB) |
+| --- | --- | ---: | ---: |
+| f32 | before | 12.73 | 3.55 |
+| f32 | after | 14.43 | 3.53 |
+| q8_0 | before | 20.60 | 2.71 |
+| q8_0 | after | 28.61 | 2.54 |
+
+The peak RSS of f32 varies from 3.03 to 3.54 GiB between launches of the same code.
+The procedure is in [tools/bench/README.md](tools/bench/README.md), and the conditions, versions and details are in the Performance section of [docs/models/cohere-transcribe2.md](docs/models/cohere-transcribe2.md).
+
+### Accuracy of q8
+
+The q8 model is accepted by `tests/q8.rs` with a criterion that depends on the CPU.
+On macOS aarch64, the generated tokens for the six reference audios must equal the official ones exactly, and the character error rate on the FLEURS transcriptions must be at most 0.25 %.
+On x86_64, a token that differs from the official one is allowed only when the gap between the official top two logits is below 0.05 and the Rust token is the official second choice; the FLEURS character error rate must be at most the same 0.25 %.
+
 ## Development
 
 Run the same checks as CI:
@@ -150,7 +185,7 @@ SPEECH_RS_REQUIRE_DATA=1 cargo test -p speech-cohere-transcribe2 --test encoder 
 ```
 
 The `model-check` workflow (`.github/workflows/model-check.yml`) runs the checks that need the real Nano weights on Windows and macOS.
-It downloads the weights at a pinned revision (about 0.9 GB), verifies their SHA-256, converts them to a GGUF, checks that the final texts of the six reference recordings equal the official ones, and runs `speech transcribe` on an mp3 and a wav file.
+It downloads the weights at a pinned revision (about 0.9 GB), verifies their SHA-256, converts them to a GGUF (f32 and q8), checks that the final texts of the six reference recordings equal the official ones, runs the q8 checks of `tests/q8.rs` (on Windows with both matrix product paths, and on macOS), and runs `speech transcribe` on an mp3 and a wav file.
 It starts in three ways:
 
 - adding the `model-check` label to a pull request,
