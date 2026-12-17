@@ -179,6 +179,40 @@ After the warmup it prints the process id to the standard error and waits for a 
 While it waits, run `vmmap --summary <pid>` from another terminal, then press Enter in the first one.
 `--pause-after-warmup` also works with `--stages`.
 
+## Windows: default build and x86-64-v3 build
+
+`.github/workflows/bench-windows.yml` measures two builds of the `bench` example on the same `windows-latest` runner.
+It runs when the `bench` label is added to a pull request and on a manual run.
+The conditions differ from the table above, because the runner has its own CPU and its own number of cores:
+
+- Threads: the default.
+  `RAYON_NUM_THREADS` is not set.
+- One launch is the warmup and one measured pass (`--passes 1`) of the 31 audios of the manifest.
+- The default build and the x86-64-v3 build (`-C target-feature=+crt-static -C target-cpu=x86-64-v3`, built in `target-v3`) alternate for 3 launches each, for f32 and then for q8.
+  The runner CPU differs between runs, so both builds are measured in the same job.
+- `dumpbin /dependents` of both executables is printed, and the job fails if one needs `VCRUNTIME*` or `MSVCP*`.
+- With the x86-64-v3 build, the job also runs the test `transcribe_reference` and `tests/q8.rs` (default path, report only).
+  A failure of `transcribe_reference` does not stop the job; the job prints whether it passed.
+- The result JSON files, the output of `compare_builds.py`, the `dumpbin` output and the test outputs are uploaded as the artifact `bench-windows-<run attempt>`.
+
+The job only measures.
+Whether the x86-64-v3 build is used is decided from the results of more than one run.
+
+## Compare two builds
+
+```bash
+python3 tools/bench/compare_builds.py --manifest manifest.json --baseline default \
+    --run default f32 default_f32_1.json --run x86-64-v3 f32 v3_f32_1.json \
+    --run default q8 default_q8_1.json --run x86-64-v3 q8 v3_q8_1.json \
+    --output-json compare.json
+```
+
+Each `--run BUILD PRECISION RESULT` is the result JSON of one launch.
+Repeat it for every launch; the launches of the same build and precision are grouped.
+The script prints a table and writes the same values as JSON.
+For each build and precision it shows the RTFx of every launch, their median, the median divided by the median of the baseline build (`--baseline`, the first build by default), and the number of audios whose text equals the official text in each launch.
+The script uses only the standard library and `manifest.py`.
+
 ## Result JSON
 
 All implementations write this form.
