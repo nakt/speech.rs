@@ -96,7 +96,8 @@ pub struct Transcriber {
 impl Transcriber {
     /// Loads the model from a GGUF file made by [`crate::convert_to_gguf`].
     ///
-    /// The GGUF file is read once and released after the weights are taken.
+    /// The tensors are read from the file one at a time while the encoder and decoder are built,
+    /// and the file is released afterwards.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, TranscribeError> {
         let model = GgufModel::open(path)?;
         let (encoder_config, mel) = configs_from_gguf(&model)?;

@@ -4,13 +4,12 @@
 //! Tensor names are the names used in the official `model.safetensors`.
 //! The metadata keys are listed in `docs/models/cohere-transcribe2.md`.
 
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use candle_core::quantized::gguf_file::{Content, Value};
+use candle_core::quantized::gguf_file::{Content, TensorInfo, Value};
 use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
 use candle_core::{Device, Tensor};
 
@@ -54,34 +53,36 @@ pub enum GgufError {
     UnsupportedTensorType { name: String, dtype: String },
 }
 
-/// A tensor as stored in the file: f32 values, or quantized blocks kept as they are.
-enum Stored {
-    F32(Tensor),
-    Quantized(Arc<QTensor>),
-}
-
-/// A GGUF file produced by the converter, read into memory.
+/// A GGUF file produced by the converter.
+///
+/// The metadata and the tensor table are held in memory.
+/// Tensor values stay in the file and are read one tensor at a time when they are asked for.
 pub struct GgufModel {
-    metadata: HashMap<String, Value>,
-    tensors: HashMap<String, Stored>,
+    content: Content,
+    reader: Mutex<BufReader<File>>,
 }
 
 impl GgufModel {
-    /// Reads every tensor and the metadata, on the CPU.
+    /// Reads the metadata and the tensor table, on the CPU.
     ///
-    /// F32 tensors are held as f32 `Tensor`s and Q8_0 tensors stay quantized.
-    /// Any other tensor type is an error.
+    /// Tensor values are not read here. Each call of [`Self::tensor`], [`Self::qmatmul`] or
+    /// [`Self::qtensor`] reads that tensor from the file, so asking for the same tensor twice
+    /// reads it twice. F32 tensors are returned as f32 `Tensor`s and Q8_0 tensors stay quantized.
+    /// Any other tensor type is an error, and so is a file that is shorter than a tensor's
+    /// position and size.
     ///
-    /// The model type and format version are checked before any tensor is read.
+    /// The model type and format version are checked before the tensor table is checked.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, GgufError> {
         let path = path.as_ref();
         let io = |source| GgufError::Io {
             path: path.display().to_string(),
             source,
         };
-        let mut reader = BufReader::new(File::open(path).map_err(io)?);
+        let file = File::open(path).map_err(io)?;
+        let file_len = file.metadata().map_err(io)?.len();
+        let mut reader = BufReader::new(file);
         let content = Content::read(&mut reader)?;
-        // Check the kind and version before reading any tensor data.
+        // Check the kind and version before checking the tensor table.
         match content.metadata.get(KEY_MODEL_TYPE) {
             None => return Err(GgufError::MissingKey(KEY_MODEL_TYPE.to_string())),
             Some(Value::String(found)) if found == MODEL_TYPE => {}
@@ -108,41 +109,64 @@ impl GgufModel {
                 });
             }
         }
-        let device = Device::Cpu;
-        let mut tensors = HashMap::new();
         for (name, info) in &content.tensor_infos {
-            let stored = match info.ggml_dtype {
-                GgmlDType::F32 => {
-                    let qtensor = content.tensor(&mut reader, name, &device)?;
-                    Stored::F32(qtensor.dequantize(&device)?)
-                }
-                GgmlDType::Q8_0 => {
-                    Stored::Quantized(Arc::new(content.tensor(&mut reader, name, &device)?))
-                }
+            match info.ggml_dtype {
+                GgmlDType::F32 | GgmlDType::Q8_0 => {}
                 other => {
                     return Err(GgufError::UnsupportedTensorType {
                         name: name.clone(),
                         dtype: format!("{other:?}"),
                     });
                 }
-            };
-            tensors.insert(name.clone(), stored);
+            }
+            let block_size = info.ggml_dtype.block_size();
+            let elems = info.shape.elem_count();
+            if elems % block_size != 0 {
+                return Err(GgufError::Candle(candle_core::Error::Msg(format!(
+                    "tensor `{name}` has {elems} elements, not a multiple of the block size {block_size}"
+                ))));
+            }
+            let size = (elems / block_size) as u64 * info.ggml_dtype.type_size() as u64;
+            let end = content
+                .tensor_data_offset
+                .saturating_add(info.offset)
+                .saturating_add(size);
+            if end > file_len {
+                return Err(GgufError::Candle(candle_core::Error::Msg(format!(
+                    "tensor `{name}` ends at byte {end} but the file has {file_len} bytes"
+                ))));
+            }
         }
-        let model = Self {
-            metadata: content.metadata,
-            tensors,
-        };
-        Ok(model)
+        Ok(Self {
+            content,
+            reader: Mutex::new(reader),
+        })
+    }
+
+    /// Reads one tensor from the file, as stored.
+    fn read(&self, name: &str) -> Result<QTensor, GgufError> {
+        if !self.content.tensor_infos.contains_key(name) {
+            return Err(GgufError::MissingTensor(name.to_string()));
+        }
+        let mut reader = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(self.content.tensor(&mut *reader, name, &Device::Cpu)?)
+    }
+
+    fn info(&self, name: &str) -> Result<&TensorInfo, GgufError> {
+        self.content
+            .tensor_infos
+            .get(name)
+            .ok_or_else(|| GgufError::MissingTensor(name.to_string()))
     }
 
     /// Returns a metadata value of any type.
     pub fn metadata(&self, key: &str) -> Option<&Value> {
-        self.metadata.get(key)
+        self.content.metadata.get(key)
     }
 
     /// Returns a string metadata value.
     pub fn string(&self, key: &str) -> Result<&str, GgufError> {
-        match self.metadata.get(key) {
+        match self.content.metadata.get(key) {
             None => Err(GgufError::MissingKey(key.to_string())),
             Some(Value::String(s)) => Ok(s),
             Some(_) => Err(GgufError::WrongType {
@@ -154,7 +178,7 @@ impl GgufModel {
 
     /// Returns a `u32` metadata value.
     pub fn u32(&self, key: &str) -> Result<u32, GgufError> {
-        match self.metadata.get(key) {
+        match self.content.metadata.get(key) {
             None => Err(GgufError::MissingKey(key.to_string())),
             Some(Value::U32(v)) => Ok(*v),
             Some(_) => Err(GgufError::WrongType {
@@ -164,56 +188,48 @@ impl GgufModel {
         }
     }
 
-    fn stored(&self, name: &str) -> Result<&Stored, GgufError> {
-        self.tensors
-            .get(name)
-            .ok_or_else(|| GgufError::MissingTensor(name.to_string()))
-    }
-
     /// Returns a tensor by its official safetensors name, as f32.
     ///
-    /// A Q8_0 tensor is dequantized on each call.
+    /// The tensor is read from the file on each call. A Q8_0 tensor is dequantized.
     pub fn tensor(&self, name: &str) -> Result<Tensor, GgufError> {
-        match self.stored(name)? {
-            Stored::F32(t) => Ok(t.clone()),
-            Stored::Quantized(q) => Ok(q.dequantize(&Device::Cpu)?),
-        }
+        Ok(self.read(name)?.dequantize(&Device::Cpu)?)
     }
 
     /// Returns a matrix product operand for a 2-D weight, by its official safetensors name.
     ///
     /// An F32 tensor gives an f32 product and a Q8_0 tensor gives a product on the quantized
     /// blocks. The weight has shape `[out, in]`, so the product is `x @ weight^T`.
+    /// The tensor is read from the file on each call.
     pub fn qmatmul(&self, name: &str) -> Result<QMatMul, GgufError> {
-        match self.stored(name)? {
-            Stored::F32(t) => Ok(QMatMul::Tensor(t.clone())),
-            Stored::Quantized(q) => Ok(QMatMul::from_arc(q.clone())?),
+        let q = self.read(name)?;
+        match q.dtype() {
+            GgmlDType::F32 => Ok(QMatMul::Tensor(q.dequantize(&Device::Cpu)?)),
+            _ => Ok(QMatMul::from_arc(Arc::new(q))?),
         }
     }
 
     /// Returns the quantized tensor for a Q8_0 tensor, and `None` for an F32 tensor.
+    ///
+    /// An F32 tensor is not read from the file. A Q8_0 tensor is read on each call.
     pub fn qtensor(&self, name: &str) -> Result<Option<Arc<QTensor>>, GgufError> {
-        match self.stored(name)? {
-            Stored::F32(_) => Ok(None),
-            Stored::Quantized(q) => Ok(Some(q.clone())),
+        match self.info(name)?.ggml_dtype {
+            GgmlDType::F32 => Ok(None),
+            _ => Ok(Some(Arc::new(self.read(name)?))),
         }
     }
 
     /// Returns the type of a tensor as stored in the file.
     pub fn tensor_dtype(&self, name: &str) -> Result<GgmlDType, GgufError> {
-        match self.stored(name)? {
-            Stored::F32(_) => Ok(GgmlDType::F32),
-            Stored::Quantized(q) => Ok(q.dtype()),
-        }
+        Ok(self.info(name)?.ggml_dtype)
     }
 
     /// Names of all tensors in the file.
     pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
-        self.tensors.keys().map(String::as_str)
+        self.content.tensor_infos.keys().map(String::as_str)
     }
 
     /// Number of tensors in the file.
     pub fn tensor_count(&self) -> usize {
-        self.tensors.len()
+        self.content.tensor_infos.len()
     }
 }
