@@ -205,3 +205,27 @@ fn open_rejects_tensor_types_other_than_f32_and_q8_0() {
     assert!(message.contains("odd.weight"), "{message}");
     assert!(message.contains("F16"), "{message}");
 }
+
+#[test]
+fn open_rejects_a_file_shorter_than_its_tensors() {
+    let dev = Device::Cpu;
+    let t = Tensor::from_vec(values(OUT * K, 6, 1.0), (OUT, K), &dev).unwrap();
+    let q8 = QTensor::quantize(&t, GgmlDType::Q8_0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("whole.gguf");
+    write_gguf(&path, &[("q8.weight", &q8)]);
+    assert!(GgufModel::open(&path).is_ok());
+
+    let bytes = std::fs::read(&path).unwrap();
+    let short = dir.path().join("short.gguf");
+    std::fs::write(&short, &bytes[..bytes.len() - 1]).unwrap();
+    let err = GgufModel::open(&short).err().expect("must fail");
+    let message = err.to_string();
+    assert!(message.contains("q8.weight"), "{message}");
+}
+
+#[test]
+fn gguf_model_can_be_shared_between_threads() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<GgufModel>();
+}
