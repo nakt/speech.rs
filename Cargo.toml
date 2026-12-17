@@ -12,6 +12,7 @@ repository = "https://github.com/nakt/speech.rs"
 clap = { version = "4", features = ["derive"] }
 candle-core = "0.11.1"
 half = "2.7.1"
+libc = "0.2"
 safetensors = "0.8.0"
 serde_json = "1"
 thiserror = "2"

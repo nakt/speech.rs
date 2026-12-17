@@ -1,0 +1,19 @@
+[project]
+name = "speech-rs-bench"
+version = "0.0.0"
+description = "Benchmark tooling for speech.rs: the manifest of audios, the official transformers run and the summary of results."
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "transformers[torch,audio] @ git+https://github.com/huggingface/transformers@c354f11433419623ffe961c10ff62c0293430883",
+    "torch",
+    "numpy",
+]
+
+[dependency-groups]
+dev = ["ruff"]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 100
