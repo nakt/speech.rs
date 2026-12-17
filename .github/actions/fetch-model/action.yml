@@ -1,0 +1,108 @@
+# Downloads the official model files and the FLEURS test clips from Hugging Face, checks the
+# SHA-256 of every file (also when it comes from the cache), and copies `tests/` into the model
+# directory where `tests/q8.rs` and `tools/bench/manifest.py` read it.
+#
+# Run it after `actions/checkout` and after SPEECH_RS_DATA_DIR is set in the job environment.
+# The files are cached under `<runner temp>/speech-rs/downloads`; the key changes when the file list
+# changes (v2 added `tests/samples.json` and the 28 wav files).
+name: Fetch the model files
+description: Download and verify the official model files and the FLEURS clips
+
+inputs:
+  repo:
+    description: Hugging Face repository of the model
+    required: true
+  revision:
+    description: Revision (commit) of the model repository
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Cache the official model files
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/speech-rs/downloads
+        key: model-files-v2-${{ inputs.revision }}
+
+    # The files are checked even when they come from the cache.
+    - name: Download and verify the official model files
+      shell: bash
+      env:
+        MODEL_REPO: ${{ inputs.repo }}
+        MODEL_REVISION: ${{ inputs.revision }}
+      run: |
+        set -euo pipefail
+        dir="$SPEECH_RS_DATA_DIR/downloads/$MODEL_REVISION"
+        mkdir -p "$dir/tests/audio"
+
+        # macOS runners may lack sha256sum and Windows (Git Bash) has no guaranteed shasum,
+        # so use whichever exists.
+        sha256() {
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$1" | cut -d' ' -f1
+          else
+            shasum -a 256 "$1" | cut -d' ' -f1
+          fi
+        }
+
+        while read -r name expected; do
+          file="$dir/$name"
+          if [ ! -f "$file" ]; then
+            curl --fail --location --retry 3 --silent --show-error \
+              --output "$file" \
+              "https://huggingface.co/$MODEL_REPO/resolve/$MODEL_REVISION/$name"
+          fi
+          actual="$(sha256 "$file")"
+          if [ "$actual" != "$expected" ]; then
+            echo "SHA-256 mismatch for $name: expected $expected, got $actual" >&2
+            exit 1
+          fi
+          echo "ok $name"
+        done <<'LIST'
+        model.safetensors 4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14
+        config.json 257e3681520efc671c34dc065cb04efdb93cb0688ace7654ea2662e5ee506d95
+        processor_config.json c6b8badb39b4621af0348edf9c2fca088ff178d8b6e664933c5023ced493b773
+        generation_config.json 66f1c7bee7c16a0ec29b660a9c178693aa3aebc527b5b49491eae5485f947bf4
+        tokenizer.json e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5
+        tests/samples.json d579d56fb44f8d6e8a2c2b7c4d7dc9f3908aaa51dc1a13ae18473ca28396a193
+        tests/audio/ar_eg-1672__row_000408.wav d5c8303190eba255f28bbcd7f2dcf2b952972975ab57e1ee4accd0a41e2bb3d7
+        tests/audio/ar_eg-1795__row_000336.wav c1ecf6ba3b0b2fff7742a256dd5a4e8e7e5562c49f159b003845ba71cfa0d4ba
+        tests/audio/cmn_hans_cn-1759__row_000709.wav ca730da966181d835e944d0bff60492a44ef476acb65445f1e4fa4baa21b5399
+        tests/audio/cmn_hans_cn-1972__row_000562.wav 094b126d2768b1e7fa3d4c60cdb7b80befec5a5db99db3778c4fb4941178d2b1
+        tests/audio/de_de-1756__row_000453.wav ed737ddb7c2da00db9d7a5ba56dc83294387d7652900b87d02812ba5770fda1c
+        tests/audio/de_de-1919__row_000298.wav f53d0f3bb1cbf32cabe82d52607bf6b9091d0d0d6429ef6ac5f3beee673e55be
+        tests/audio/el_gr-1716__row_000235.wav c5e10441508bf52b3254a33bfa6ba56c09ea91035e8c7ff242afd5f1112ba53d
+        tests/audio/el_gr-1752__row_000511.wav 68f350a61e5d8d5c5160203c99626f3901030c8ced19153843e44ff1667b3596
+        tests/audio/en_us-1671__row_000110.wav 5463a41f2bee3e2283d053153f07f411d9c81f6c80528781a53027400e180afb
+        tests/audio/en_us-1852__row_000300.wav f9dbd1282c3e26246abb4b1e90c617fbfb2505561081b5acc872a2d698aa2039
+        tests/audio/es_419-1664__row_000265.wav 33eb8b3e3a0dc9c150a60e172b424efe92775544a4db7297991d606f7bea673c
+        tests/audio/es_419-1729__row_000047.wav 9ca157655ce559f7cef553ab3367a4755cefb81a5d38a142c55f405dcb5d4988
+        tests/audio/fr_fr-1735__row_000425.wav 40a78fa80117196abcb6c616557381669826918ac567e995bead43f839f1dbf5
+        tests/audio/fr_fr-1765__row_000184.wav a12825e8fbf4db24341261f27f69e08d1497e1baa191c61442609d5cb5bb8d49
+        tests/audio/it_it-1694__row_000233.wav 5b4a623644498ce40795c8c2fc92567db90d31f5a2c66e4af5254967860931dc
+        tests/audio/it_it-1842__row_000443.wav 6ed7a9e0401047d5d326fffca6d015f60eceefb730a6c090f8b800d729778567
+        tests/audio/ja_jp-1744__row_000641.wav 9c8102a292195b484d915d52adc708843777a27ed89f948431b396e401310004
+        tests/audio/ja_jp-1961__row_000592.wav cba6f10f122de2081e967752131890497163706d162bd60c55156b5094ebe995
+        tests/audio/ko_kr-1670__row_000138.wav 4a5d8cf7075f74f90019db1e1dee20ab26febc8b9dc810beb8f632f74f1743ae
+        tests/audio/ko_kr-1679__row_000071.wav e149b09d617316cbb525e2579bacb94e186ff732e54915af7fb42b64d22fed1e
+        tests/audio/nl_nl-1689__row_000342.wav 444c6125074df854274e6254b3ca7316ba735e8c536e4f90704bbe07c4e4b627
+        tests/audio/nl_nl-1937__row_000351.wav 1c456de392a230d1e45aad9c8a3ae0d82295919aa55826f0d15f69d6b62f4816
+        tests/audio/pl_pl-1735__row_000378.wav 8015f056f4ed1df7f2338f4aa33f397d473519890e35c62f78860c9d1bc6b305
+        tests/audio/pl_pl-1769__row_000040.wav 7af1ffe28348316d1b165ddce304893f5d5e0949268fe68e8c2765f9c64bf0b2
+        tests/audio/pt_br-1797__row_000323.wav e687695e38543f8c1f1bba354498164f2fcb0c502bca7e2957734165429e64d0
+        tests/audio/pt_br-1829__row_000739.wav 4db489a5d2f440faf6e6c86b5f0adc6ed706e7e3395a13b5ed29c261976a26e2
+        tests/audio/vi_vn-1675__row_000005.wav c53a5d0f12047eb53704301be76da3fd7b89c85cabdf099d1dd042567d337d06
+        tests/audio/vi_vn-1813__row_000347.wav 677b0818440f745e31470cd769e1547921772959aa6de6ff4f8549d88ad41380
+        LIST
+
+    # `tests/q8.rs` and `tools/bench/manifest.py` read the clips from the model directory.
+    - name: Copy the test clips to the model directory
+      shell: bash
+      env:
+        MODEL_REVISION: ${{ inputs.revision }}
+      run: |
+        set -euo pipefail
+        model_dir="$SPEECH_RS_DATA_DIR/models/cohere-transcribe-2.0-nano/$MODEL_REVISION"
+        mkdir -p "$model_dir/tests"
+        cp -R "$SPEECH_RS_DATA_DIR/downloads/$MODEL_REVISION/tests/." "$model_dir/tests/"
