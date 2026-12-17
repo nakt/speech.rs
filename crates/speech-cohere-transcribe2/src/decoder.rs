@@ -307,6 +307,9 @@ pub struct Decoder {
 
 /// State of one generation: cross-attention keys and values of every layer, computed once
 /// from the encoder output, and the self-attention KV cache.
+///
+/// Every key is stored transposed and contiguous, (heads, head size, frames or tokens), so
+/// that the attention matrix product needs no copy per step.
 pub struct DecoderState {
     cross: Vec<(Tensor, Tensor)>,
     self_kv: Vec<Option<(Tensor, Tensor)>>,
@@ -500,6 +503,7 @@ impl Decoder {
                 .reshape((frames, c.num_attention_heads, c.head_dim))?;
             let k = rms_norm(&k, &a.k_norm, c.rms_norm_eps)?
                 .transpose(0, 1)?
+                .transpose(1, 2)?
                 .contiguous()?;
             let v = a
                 .v_proj
@@ -566,10 +570,10 @@ impl Decoder {
             let q = apply_rope(&rms_norm(&q, &a.q_norm, c.rms_norm_eps)?, &cos, &sin)?;
             let k = apply_rope(&rms_norm(&k, &a.k_norm, c.rms_norm_eps)?, &cos, &sin)?;
             let q = q.transpose(0, 1)?.contiguous()?;
-            let k = k.transpose(0, 1)?.contiguous()?;
+            let k = k.transpose(0, 1)?.transpose(1, 2)?.contiguous()?;
             let v = v.transpose(0, 1)?.contiguous()?;
             let (k_all, v_all) = match &state.self_kv[i] {
-                Some((pk, pv)) => (Tensor::cat(&[pk, &k], 1)?, Tensor::cat(&[pv, &v], 1)?),
+                Some((pk, pv)) => (Tensor::cat(&[pk, &k], 2)?, Tensor::cat(&[pv, &v], 1)?),
                 None => (k, v),
             };
             let k_rep = repeat_kv(&k_all, rep)?;
@@ -692,29 +696,30 @@ fn causal_mask(past: usize, n: usize, device: &Device) -> candle_core::Result<Te
     Tensor::from_vec(data, (n, total), device)
 }
 
-/// (kv_heads, t, d) -> (kv_heads * rep, t, d), where head `h` of the result is head `h / rep`.
+/// (kv_heads, a, b) -> (kv_heads * rep, a, b), where head `h` of the result is head `h / rep`.
+/// Only the leading dimension is widened, so it serves both the values and the transposed keys.
 fn repeat_kv(x: &Tensor, rep: usize) -> candle_core::Result<Tensor> {
     if rep == 1 {
         return Ok(x.clone());
     }
-    let (heads, t, d) = x.dims3()?;
+    let (heads, a, b) = x.dims3()?;
     x.unsqueeze(1)?
-        .expand((heads, rep, t, d))?
+        .expand((heads, rep, a, b))?
         .contiguous()?
-        .reshape((heads * rep, t, d))
+        .reshape((heads * rep, a, b))
 }
 
-/// Scaled dot-product attention. `q` is (heads, n, d); `k` and `v` are (heads, t, d).
-/// Returns (heads, n, d).
+/// Scaled dot-product attention. `q` is (heads, n, d); `k_t` is the transposed keys
+/// (heads, d, t) and `v` is (heads, t, d). Returns (heads, n, d).
 fn attend(
     q: &Tensor,
-    k: &Tensor,
+    k_t: &Tensor,
     v: &Tensor,
     mask: Option<&Tensor>,
     head_dim: usize,
 ) -> candle_core::Result<Tensor> {
     let scale = 1.0 / (head_dim as f64).sqrt();
-    let mut scores = (q.matmul(&k.transpose(1, 2)?.contiguous()?)? * scale)?;
+    let mut scores = (q.matmul(k_t)? * scale)?;
     if let Some(mask) = mask {
         scores = scores.broadcast_add(mask)?;
     }
