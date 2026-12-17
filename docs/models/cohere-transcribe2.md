@@ -680,28 +680,190 @@ They are outside the scope of the first release and their tensors are listed abo
 - The decoding of mp3 and m4a and the resampling in `speech-cli` have no official reference, so they are checked only for working behavior, not for equality with the official values.
   The check is that the converted audio is 16 kHz mono, its length is within 50 ms of the original (the m4a fixture is 448 samples, 28 ms, longer because symphonia 0.6 does not apply gapless information for isomp4), and its normalized cross-correlation with the original 16 kHz audio is at least 0.9 (measured: mp3 0.9995, m4a 0.9913, 22.05 kHz stereo wav 0.9995).
   Transcribing these inputs with the real weights gave the same text as the official one on macOS, but that is not an acceptance criterion.
-- q8 (`--precision q8`, `Q8_0` weights for the linear layers and the token embedding) is accepted on macOS (aarch64) by two checks in `tests/q8.rs` (the numbers below come from `SPEECH_RS_REQUIRE_DATA=1 cargo test --release -p speech-cohere-transcribe2 --test q8 -- --nocapture`; debug gave the same values):
-  - (a) For the six reference audios (10 segments), the token id sequences of the Rust mel, the q8 encoder and the q8 greedy decoder equal the official `generated_ids` exactly.
-  - (b) For the 56 FLEURS transcriptions (28 audios in `tests/samples.json` of the model repository, verbatim and clean, each with its language), the character error rate of q8 against the official text is at most 0.25 %.
+- q8 (`--precision q8`, `Q8_0` weights for the linear layers and the token embedding) is accepted by two checks in `tests/q8.rs` (the numbers below come from `SPEECH_RS_REQUIRE_DATA=1 cargo test --release -p speech-cohere-transcribe2 --test q8 -- --nocapture`; debug gave the same values on macOS):
+  - (a) For the six reference audios (10 segments, 684 steps), the test gives the prompt to `Decoder::forward`, takes the top-1 token of each step (the smallest id among equal logits) and compares it with the official `generated_ids[step]`, then feeds the official token to go to the next step.
+    Feeding the official token keeps the steps after a mismatch comparable; a free greedy run diverges after the first mismatch and would hide a mismatch to a token other than the official second choice, or a difference in length only.
+    Until the first mismatch the computation equals that of `generate`.
+    The official gap between the top two logits and the official top two tokens come from `fixtures/cohere-transcribe2/decoder_top2.json`.
+    The numbers of segments (10) and steps (684) are asserted on every platform.
+  - (b) For the 56 FLEURS transcriptions (28 audios in `tests/samples.json` of the model repository, verbatim and clean, each with its language), the character error rate of q8 against the official text is at most 0.25 % on every platform.
     The rate is the sum of the edit distances over the Unicode scalar values (trimmed text) divided by the number of official characters.
-    Measured: q8 0.0294 % (3 of 10194 characters), 54 of 56 equal to the official text; f32 0.0000 %, 56 of 56 equal.
+  - Criterion of (a) by platform (`judge_deviations`):
+    - macOS aarch64: no mismatch is allowed, which is the same as the greedy ids equalling the official ids.
+    - x86_64, on any OS (the Q8_0 kernel path is chosen by the CPU, not by the OS): a mismatch is allowed only when the official gap is below 0.05 (`X86_MAX_ALLOWED_GAP`) and the Rust token is the official second choice, that is, a swap at a near tie.
+      Any other mismatch fails.
+      Basis: the first mismatch of every x86 run of pull request 9 was a swap to the second choice at step 7 of segment 0 of `zh_verbatim_over35`, at a gap of 0.0194, so 0.05 is about 2.5 times that gap; the all-step comparison below later found a second swap at step 41 (gap 0.0018), also inside the limit.
+      The rule relies on the fixture having at most 3 steps with an official gap below 0.05 and none of them having EOS as the first or second choice, which `near_ties_in_the_fixture_are_few_and_do_not_involve_eos` in `tests/decoder_top2_fixture.rs` asserts; if that test fails after the fixture is regenerated, review this rule.
+      On x86_64 the test also runs a free greedy generation of each segment and prints the Rust and official token counts and the character error rate of each audio's final text (printed, not judged).
+    - other platforms: mismatches are printed and not judged (no measurement, no criterion).
+  - Measured on macOS aarch64 (M3 by hand, M1 virtual machine in CI, same values): (a) 10 of 10 segments equal, no mismatch.
+    (b) q8 0.0294 % (3 of 10194 characters), 54 of 56 equal to the official text; f32 0.0000 %, 56 of 56 equal.
     The two differences are `fr_fr-1735__row_000425` verbatim (`émigrant` became `immigrant`, 2 characters) and `cmn_hans_cn-1759__row_000709` clean (`,` became `。`, 1 character).
+  - Measured on x86_64 (pull request 9: `model-check` run 50059610055 and `bench-windows` run 50059632954, two attempts) with the earlier comparison that stopped at the first mismatch:
+
+    | Run | Path | (a) | (b) q8 | (b) f32 |
+    | --- | --- | --- | --- | --- |
+    | Windows, Intel Xeon Platinum 8573C, default | 256 elements (AVX512-VNNI) | 9/10, step 7 of segment 0 of `zh_verbatim_over35` | 0.0490 % (5/10194), 53/56 | 0.0000 %, 56/56 |
+    | Windows, same CPU, `MISTRALRS_FORCE_AVX2=1` | 32 elements | 9/10, same step | 0.0687 % (7/10194), 51/56 | 0.0000 %, 56/56 |
+    | Windows, Intel, x86-64-v3 build, default | 256 elements | 9/10, same step | 0.0490 % (5/10194), 53/56 | 0.0000 %, 56/56 |
+    | Windows, AMD EPYC 9V74, x86-64-v3 build, default | 256 elements | 9/10, same step | 0.0687 % (7/10194), 53/56 | 0.0000 %, 56/56 |
+
+    - The mismatch in every x86 run is step 7 of segment 0 of `zh_verbatim_over35`: the official gap is 0.0194, the Rust token 537 is the official second choice, and the official token is 4609.
+      After it Rust produced 131 tokens and the official implementation 130.
+      This mismatch is inside the allowed range.
+    - That comparison stopped at the first mismatch, so the steps after step 7 were not compared there.
+  - Measured on x86_64 with the all-step comparison (pull request 11: `model-check` run 50099812843 on AMD EPYC 9V45 with AVX512-VNNI, and run 50174784319 on AMD EPYC 7763 without AVX512 or VNNI):
+
+    | Run | Path | (a) mismatches, all allowed | (b) q8 | (b) f32 |
+    | --- | --- | --- | --- | --- |
+    | Windows, AMD EPYC 9V45, default | 256 elements (AVX512-VNNI) | 2 of 684 steps | 0.0490 % (5/10194), 53/56 | 0.0000 %, 56/56 |
+    | Windows, same CPU, `MISTRALRS_FORCE_AVX2=1` | 32 elements | 2 of 684 steps | 0.0687 % (7/10194), 51/56 | 0.0000 %, 56/56 |
+    | Windows, AMD EPYC 7763 (no VNNI), default | 32 elements | 1 of 684 steps | 0.0687 % (7/10194), 53/56 | 0.0000 %, 56/56 |
+    | Windows, same CPU, `MISTRALRS_FORCE_AVX2=1` | 32 elements | 1 of 684 steps | 0.0687 % (7/10194), 53/56 | 0.0000 %, 56/56 |
+
+    - On the AMD EPYC 9V45 runner, on both paths, the two mismatches are in segment 0 of `zh_verbatim_over35`: step 7 (official gap 0.0194, Rust 537, official 4609) and step 41 (official gap 0.0018, Rust 13829, official 14662); in both the Rust token is the official second choice, so both are allowed and the judgement passed.
+      Step 61 (official gap 0.0236), the third step below 0.05, matched.
+    - On the AMD EPYC 7763 runner (no AVX512, no VNNI, so the default path is the 32-element path), on both paths, the only mismatch is step 41 (the same swap, allowed); step 7 matched.
+      Its free greedy generation gave the official token count in every segment, including segment 0 of `zh_verbatim_over35` (130), but the final text of `zh_verbatim_over35` still differs (character error rate 1.77 %, 2 of 113 characters); the other final texts equal the official ones.
+    - On the AMD EPYC 9V45 runner the free greedy generation (printed, not judged) gave the official token counts in every segment except segment 0 of `zh_verbatim_over35` (131 against 130); the final texts equal the official ones except `zh_verbatim_over35` (character error rate 1.77 %, 2 of 113 characters), on both paths.
+    - In the same run, macOS gave no mismatch in 684 steps and q8 0.0294 % (3/10194), 54 of 56.
+    - The CPU of the `model-check` Windows runner changes from run to run: Intel Xeon Platinum 8573C with AVX512-VNNI (the pull request 9 `model-check` run and `bench-windows` attempt 1), AMD EPYC 9V74 (attempt 2), AMD EPYC 9V45 (the first pull request 11 `model-check` run), all of which chose the 256-element path, and AMD EPYC 7763 without AVX512 or VNNI (the last pull request 11 `model-check` run), which chose the 32-element path.
+      `MISTRALRS_FORCE_AVX2=1` changes only the stage of the quantized matrix product; f32 `gemm` and other operations still use the AVX512 instructions where the CPU has them, so on the VNNI runners it is not the same as a real machine without VNNI, which the AMD EPYC 7763 run measured.
+    - With the same 256-element path, the AMD EPYC 9V74 run (`x86-64-v3` build) gave a different (b) result (0.0687 %) from the Intel runs (0.0490 %), while the AMD EPYC 9V45 run (default build) gave the same 0.0490 % as Intel; the cause was not investigated.
+      All x86 runs stayed below 0.25 %; the largest was 0.0687 %.
+    - On x86 the final text of `zh_verbatim_over35` differs from the official one: the q8 match count of the `bench-windows` runs is 29 of 31 (this audio and `fr_fr-1735__row_000425`).
+      The f32 match count is 31 of 31.
   - Basis of the 0.25 % limit: simulating the same `Q8_0` range with the official implementation gave all 10 segments equal and a character error rate of 0.020 % (2 characters) against the official f32 texts; quantizing the 1x1 convolutions as well gives 0.049 %, so they stay f32.
     The limit is about five times the latter, because with only a few edited characters a smaller margin could be exceeded by a difference in rounding order alone.
   - Conversion of Nano to q8 took about 1.3 s with a maximum of about 250 MB of memory.
-  - Speed is not measured here; it is measured in the second half of M5.
+  - Speed and memory are in [Performance](#performance).
+  - The `model-check` workflow runs `tests/q8.rs` on Windows (the default path, and `MISTRALRS_FORCE_AVX2=1`) and on macOS, and judges (a) and (b).
+    The default Windows step tests the 256-element path only when the runner CPU has VNNI; on a runner without it (such as AMD EPYC 7763) both Windows steps run the 32-element path, so check the `level=` line of the `q8-Windows` artifact to see which paths a run covered.
+    `SPEECH_RS_Q8_REPORT_ONLY=1` still makes the tests print without judging (the counts of segments, steps and outputs are still asserted); `bench-windows` runs q8 with it.
+  - If the judgement fails after merging on a CPU that was not measured (the Windows runner CPU changes per run; only the four CPUs above were measured), do not pass it by re-running.
+    Record the list of mismatches, report it, and confirm the criterion with the user first, because a re-run cannot tell a wrong criterion from a q8 defect.
+  - Besides that, the weight-free CI test `small_model_q8_is_close_to_f32` (`tests/decoder.rs`) bounds the relative error between f32 and q8 by 10 %.
 - Step 41 of segment 0 of `zh_verbatim_over35` has a difference of only 0.0018 between the official first and second logits.
   With q8 the result can flip depending on how the rounding comes out: a one-ulp difference in the dither changes the q8 encoder output by 3 to 5 % (relative) through the rounding of the inputs of the `Q8_0` products, which is as large as the difference between q8 and f32.
   Before the dither fix below, this step was wrong in the release build.
-  A simulation that quantizes the inputs in blocks of 256 (the path of x86 CPUs with VNNI, where candle uses 256-element blocks when k is a multiple of 256) was also wrong at this step, and its FLEURS rate was 0.079 %.
-- The pass of (a) is a result of this environment (macOS aarch64).
-  `tests/q8.rs` judges (a) on macOS aarch64 only; on other platforms it prints each mismatch (segment, step, official top-two gap, Rust and official tokens) without judging it.
-  The criteria of the other platforms, and whether (a) stays as it is (alternatives: feed the official mel to (a), or allow a flip at such a narrow step), are decided together with the x86 criterion with the user in the second half of M5.
-  (b) has no platform condition, but it needs the q8 GGUF and the model files, so it runs only where they are provided.
-  The `model-check` workflow runs `tests/q8.rs` on both OSes with `SPEECH_RS_Q8_REPORT_ONLY=1`, which prints the results of (a) and (b) without judging them.
-  Besides that, the weight-free CI test `small_model_q8_is_close_to_f32` (`tests/decoder.rs`) bounds the relative error between f32 and q8 by 10 %.
+  A simulation that quantizes the inputs in blocks of 256 (the path of x86 CPUs with VNNI, where candle uses 256-element blocks when k is a multiple of 256) was wrong at this step, and its FLEURS rate was 0.079 %.
+  On real x86 machines step 41 flipped to the second choice in every all-step comparison (on both paths), and step 7 (gap 0.0194) also flipped on the VNNI runner but not on the runner without VNNI.
+- The Windows target-cpu rule: the distributed Windows .exe keeps the default `x86-64`; an `x86-64-v3` .exe is added only if, in two runs, the real-time factor of both f32 and q8 rises by 15 % or more.
+  Two `bench-windows` runs compared the default build with an `x86-64-v3` build (median of 3 launches, ratio of v3 to default):
+
+  | Runner CPU | f32 default | f32 v3 | f32 ratio | q8 default | q8 v3 | q8 ratio |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | Intel Xeon Platinum 8573C | 4.632 | 4.644 | 1.003 | 8.590 | 8.808 | 1.025 |
+  | AMD EPYC 9V74 | 6.060 | 6.096 | 1.006 | 9.830 | 10.133 | 1.031 |
+
+  Neither run reached 15 % (the largest was 3.1 %), so no `x86-64-v3` .exe is added, and `release.yml` and `.cargo/config.toml` are unchanged.
+  The `transcribe_reference` test passed with the `x86-64-v3` build in both runs, so the final texts of the six reference audios equal the official ones also with that build, and the executables did not depend on the VCRUNTIME and MSVCP DLLs (`+crt-static` stays in effect).
 - The dither noise (`torch_randn`) changed by one ulp with the build profile, because an optimized build merges `cos` and `sin` into one `sincos` call.
   The two calls are now kept apart with `black_box`, so the noise no longer depends on the build profile (commit 7e76f5a).
+
+## Performance
+
+Speed and memory of five implementations, measured on one machine.
+The procedure and the scripts are in `tools/bench/README.md`.
+
+### Conditions
+
+- Machine: Apple M3, macOS 26.6.2, CPU only, 4 threads.
+- Audios: 31 in total, the 28 FLEURS clips of the model repository (9.96 to 25.8 s) and three reference audios that are split into several chunks (`ja_verbatim_long`, `en_verbatim_long`, `zh_verbatim_over35`).
+  The mode is verbatim.
+- Warmup: after loading the model, the first audio is transcribed once in each process and not recorded.
+  The measured run is 3 passes over all 31 audios.
+- Real-time factor (RTFx): the audio seconds of one pass divided by the transcription seconds of the pass (larger is faster); the table shows the median of the passes.
+  The transcription seconds start when the samples are given and end when the final text is returned; loading the model is not included.
+- p50 and p90: the transcription seconds of each audio, over the FLEURS audios of all passes.
+- Load: the seconds to load the model, measured after the weights were read once to fill the OS cache.
+- Peak RSS: the maximum resident set size of the whole process, from `/usr/bin/time -l`.
+- Matches: the number of the 31 audios whose text equals the official text after trimming white space.
+  It shows that the implementations did the same work and is not a pass or fail.
+
+### Versions
+
+- Official transformers float32: transformers commit `c354f11433419623ffe961c10ff62c0293430883`, torch 2.15.0 (matrix products by Accelerate), model revision `5c711e69110b7a9759876fe2e1ad4d831ab7bdc8`.
+- speech.cpp F32 and Q8_0: speech.cpp 0.19.0 (commit `c659394d7bcd912fd7e0c8721c42e3c39e428670`, ggml commit `2e0321200c448d94b3528ff69e432125967a8430`), run with `--device cpu`.
+- speech.rs f32 and q8: commit `455ac2014e006bca4b0419af0c7ca2d7aed3f942` (before pull request 10), candle-core 0.11.1 (the default `gemm` crate, Accelerate is not used).
+
+### Five implementations
+
+All five rows were measured in the same time window, so the machine state is the same.
+
+| Implementation | RTFx | p50 (s) | p90 (s) | Load (s) | Peak RSS (GiB) | Matches |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| official transformers float32 | 18.18 | 0.80 | 1.36 | 0.61 | 4.76 | 31/31 |
+| speech.cpp F32 | 10.01 | 1.63 | 2.64 | 0.34 | 2.00 | 31/31 |
+| speech.cpp Q8_0 | 22.51 | 0.74 | 1.14 | 0.16 | 0.76 | 31/31 |
+| speech.rs f32 | 12.90 | 1.18 | 2.19 | 1.26 | 3.04 | 31/31 |
+| speech.rs q8_0 | 21.96 | 0.68 | 1.28 | 0.20 | 3.07 | 30/31 |
+
+- The one mismatch of speech.rs q8 is `fr_fr-1735__row_000425` (`émigrant` became `immigrant`), inside the 0.25 % limit of (b).
+- The official implementation uses about as much CPU time as real time (116 s and 110 s), because Accelerate (AMX) does the matrix products; speech.rs f32 uses 377 s of CPU time over 152 s of real time, because the 4-thread `gemm` keeps the cores busy.
+- speech.rs q8 is about equal to speech.cpp Q8_0 in RTFx and faster in p50; speech.rs f32 is faster than speech.cpp F32 and slower than the official implementation.
+
+### After the memory and speed changes (pull request 10)
+
+Pull request 10 changed two things: `GgufModel` reads each tensor from the file when it is needed instead of reading all tensors at open, and the decoder keeps the attention keys in a contiguous transposed layout.
+Commit `ada06d7` is the one that was measured.
+After that, commit `8f7cf92` changed only `encoder.rs`: when building the encoder from a q8 file, each quantized tensor is read once instead of 2 to 3 times.
+The computation is unchanged.
+In an f32 file only the bridge weight (`transf_decoder._decoder.encoder_bridge.weight`) is now read once instead of twice; every other f32 tensor is read once both before and after the change.
+The effect of this commit on the load time and memory was not measured.
+The values below are those of `ada06d7`.
+
+The two rows of each implementation were measured one after the other in a different time window from the five-implementation table, so the values (for example q8 22.0 and 20.6) are not comparable with that table.
+Only the before and after pair inside this table is comparable.
+
+| Implementation | Build | RTFx | p50 (s) | p90 (s) | Load (s) | Peak RSS (GiB) | Matches |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| f32 | before (`77bf2c3`) | 12.73 | 1.19 | 2.21 | 1.33 | 3.55 | 31/31 |
+| f32 | after (`ada06d7`) | 14.43 | 1.08 | 1.83 | 0.95 | 3.53 | 31/31 |
+| q8_0 | before (`77bf2c3`) | 20.60 | 0.84 | 1.30 | 0.19 | 2.71 | 30/31 |
+| q8_0 | after (`ada06d7`) | 28.61 | 0.77 | 0.91 | 0.18 | 2.54 | 30/31 |
+
+- RTFx rose by 13 % for f32 (12.73 to 14.43) and by 39 % for q8 (20.60 to 28.61).
+- The texts of the 31 audios (`--passes 1`) are equal before and after, for f32 and q8.
+- The peak RSS of f32 varies from 3.03 to 3.54 GiB between launches of the same code, because it is decided by the peak while loading and by what malloc holds (see below); a difference of this size between two launches is not a change of the code.
+- In a 30 s `sample` of q8, the samples of `copy_strided_src` (copies of non-contiguous tensors) fell from 5366 to 1044 (about 80 %).
+  The remaining callers are `ConvModule::forward` of the encoder (54 %), `SelfAttention::forward` (28 %), `repeat_kv` of the decoder (7 %) and `Decoder::start` (6 %).
+
+### Time by stage and by function (before pull request 10, commit `455ac20`)
+
+These values are from before pull request 10 and do not describe the current code; the stage shares and the function shares will have changed, most of all `copy_strided_src`.
+
+The stage times are the median of 3 runs on `ar_eg-1672__row_000408` (10 s, 58 tokens):
+
+| | mel | encoder | decoder |
+| --- | ---: | ---: | ---: |
+| f32 | 0.018 s (2 %) | 0.446 s (49 %) | 0.438 s (49 %) |
+| q8 | 0.018 s (4 %) | 0.263 s (59 %) | 0.162 s (36 %) |
+
+The shares of functions in the work (waiting and spinning excluded) of a 30 s `sample`:
+
+- q8: i8mm `Q8_0` matrix product 38.3 %, f32 `gemm` 14.4 %, `copy_strided_src` 10.9 %, `Q8_0` `gemv` (one-row products of the decoder) 12.5 %, `conv2d` 5.4 %, `expf` 4.4 %, quantizing the inputs to `Q8_0` 2.0 %.
+- f32: f32 `gemm` 78 % (the 4x4x4 micro kernel 56.1 %, `gemm_basic` 15.1 %, packing 6.8 %), `copy_strided_src` 7.1 %, `conv2d` 3.8 %, `expf` 2.5 %.
+- The workers of candle's `BarrierPool` spin while waiting; in q8 these samples were 51 % of the work (f32 18 %).
+  Setting `CANDLE_BARRIER_POOL_SPIN_LIMIT` to 0 or 2500 changed the real-time factor by at most 2.4 %, so the spin does not lengthen the real time.
+
+### Memory (after pull request 10)
+
+Live allocations are the bytes that the code holds; RSS also contains what malloc keeps after freeing.
+
+- Peak live allocation while loading (`ada06d7`): f32 3.03 GiB before and 1.66 GiB after; q8 0.78 GiB before and 0.57 GiB after.
+  After all audios the live allocation is the same before and after (f32 1.671 GiB, q8 0.976 GiB).
+- The peak RSS of the whole process did not fall for f32 (3.55 to 3.53 GiB).
+  After the change, malloc keeps about 1.7 GB of freed large regions (`MALLOC_LARGE (empty)`) while the audios are processed, and this decides the peak; before the change these regions were reused by later allocations (265 MB), so the peak was decided by loading (not confirmed).
+- Not addressed, q8: the live allocation stays at 0.97 to 1.02 GiB from the end of the warmup, but RSS grows each time a longer segment is processed (0.855 GiB after loading, 1.272 after the warmup, 2.251 after a 25 s audio, 2.793 after a 44.8 s audio, 3.056 at the end, in the run of `77bf2c3`) and does not fall.
+  About 1.7 to 1.9 GiB of it is freed memory that the macOS malloc keeps (`MALLOC_LARGE (empty)`, all resident).
+  It grows because large temporary tensors whose size depends on the segment length, mainly the output and the work area of the first subsampling convolution ((256, 1750, 64) in f32, 115 MB for a 35 s segment), are allocated again for every segment.
+  No tensor that this code created stays alive.
+  Candidates, none verified: asking malloc to return memory at the end of each segment (`malloc_zone_pressure_relief` on macOS), making these temporary tensors a fixed size or reusing them, and another allocator for the CLI.
+- Not addressed, q8: the live allocation grows by 0.415 GiB between the load and the end of the warmup, which matches the repacked copy of the `Q8_0` weights (`repacked_qs`, Q8_0x4, the same size as the original) that candle makes at the first matrix product and keeps next to the original.
+  It is recorded only; whether the original can be released depends on the inside of candle.
+- The largest live allocation within a segment is in the subsampling (1.20 GiB for a 35 s segment in q8, 0.21 GiB above the live allocation at the start of the segment, and 1.90 GiB for f32); the encoder layers and the decoder add less than 30 MB.
+- For reference, the peak of speech.cpp Q8_0 is 0.76 GiB (its file is 0.49 GB).
 
 ## GGUF file format
 
