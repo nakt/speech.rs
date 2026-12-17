@@ -88,9 +88,14 @@ def summarize_group(
         if bad is not None:
             mismatches.append({"name": name, "expected": expected[name], "actual": bad["text"]})
 
+    # speech.cpp runs one process per language, so the same files repeat across results.
     files = []
+    seen: set[tuple[str, str]] = set()
     for res in results:
         for f in res.get("files", []):
+            if (f["role"], f["path"]) in seen:
+                continue
+            seen.add((f["role"], f["path"]))
             path = Path(f["path"])
             files.append(
                 {
