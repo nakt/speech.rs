@@ -726,7 +726,7 @@ They are outside the scope of the first release and their tensors are listed abo
     - The CPU of the `model-check` Windows runner changes from run to run: Intel Xeon Platinum 8573C with AVX512-VNNI (the pull request 9 `model-check` run and `bench-windows` attempt 1), AMD EPYC 9V74 (attempt 2) and AMD EPYC 9V45 (the pull request 11 `model-check` run); all chose the 256-element path.
       A runner without VNNI was not obtained, and the 32-element path was measured only with `MISTRALRS_FORCE_AVX2=1`.
       That variable changes only the stage of the quantized matrix product; f32 `gemm` and other operations still use the AVX512 instructions, so the result is not necessarily the same as on a real machine without VNNI.
-    - With the same 256-element path, the Intel and AMD runners gave different (b) results (0.0490 % and 0.0687 %); the cause (for example the kernel choice per CPU) was not investigated.
+    - With the same 256-element path, the AMD EPYC 9V74 run (`x86-64-v3` build) gave a different (b) result (0.0687 %) from the Intel runs (0.0490 %), while the AMD EPYC 9V45 run (default build) gave the same 0.0490 % as Intel; the cause was not investigated.
       All x86 runs stayed below 0.25 %; the largest was 0.0687 %.
     - On x86 the final text of `zh_verbatim_over35` differs from the official one: the q8 match count of the `bench-windows` runs is 29 of 31 (this audio and `fr_fr-1735__row_000425`).
       The f32 match count is 31 of 31.
