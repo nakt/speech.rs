@@ -219,3 +219,23 @@ It adds the SHA-256 of every file in `files`, the commits and the versions.
 The texts that differ from the official text are listed with the expected and the actual text.
 When a result has `stages` or `memory_points`, they are shown in separate tables.
 The script uses only the standard library and `manifest.py`, so `python3` is enough.
+
+## Run time of the whole manifest
+
+These are the elapsed times of a dry run of the 31 audios with `--passes 1`, one implementation at a time, on the development machine while other work was running on it.
+Use them to plan a measurement, and expect them to change.
+The values of the dry run are not results and are not written here.
+
+| Implementation | One pass, wall clock | Estimate for 3 passes |
+| --- | --- | --- |
+| Official transformers | 12 min | 13 min |
+| speech.rs f32 | 16.5 min | 18.5 min |
+| speech.cpp F32 | 22.5 min | 25 min |
+| speech.cpp Q8_0 | 2 min | 5 min |
+
+- The estimate is the one-pass time plus two more passes of the transcription seconds (about 0.6 to 1.6 min each).
+- Except for speech.cpp Q8_0, the processes spent most of the wall clock outside the timed sections: the user CPU time of the official run and the speech.rs run was a small part of the wall clock, and two speech.cpp F32 processes waited for minutes, one in the load and one in a transcription.
+  The cause was not identified (other work on the machine is the likely one).
+  Without the two waits, the speech.cpp F32 run took about 1.5 min.
+  Plan for the longer times above, and compare the wall clock with the user CPU time in each `.time` file before you trust a run.
+- Run the implementations one at a time, and keep other heavy work off the machine during a measurement.
