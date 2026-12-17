@@ -134,6 +134,49 @@ It writes `<prefix>_<language>.json` (the result JSON) and `<prefix>_<language>.
 The summary takes the maximum of the peak memory and the median of the load seconds over the processes.
 If a recognition stops at the most the model writes, `speech asr` exits with 3; the script warns and keeps the result (the `stop` of each run is in the JSON).
 
+## speech.rs
+
+The speech.rs run is the example `bench` of `speech-cohere-transcribe2`.
+It is not part of the distributed CLI.
+
+```bash
+cargo build --release -p speech-cohere-transcribe2 --example bench
+```
+
+The run for the table (no `--stages`, no pause):
+
+```bash
+RAYON_NUM_THREADS=4 /usr/bin/time -l target/release/examples/bench \
+    --model model-f32.gguf --manifest manifest.json -o rust_f32.json --passes 3 2> rust_f32.time
+```
+
+- It reads the precision from `speech.precision` of the GGUF and writes it as `precision`.
+- It reads the GGUF once before the load, so that the load seconds do not include the disk read, and measures `Transcriber::load`.
+- The threads come from `RAYON_NUM_THREADS`.
+  If it is not set, `threads` in the JSON says so.
+- On Windows the memory points are not measured, and `memory_points` says so.
+
+The run for the stages (separate from the table, because the parts are loaded separately and the peak memory and the seconds differ):
+
+```bash
+RAYON_NUM_THREADS=4 target/release/examples/bench \
+    --model model-f32.gguf --manifest manifest.json -o rust_f32_stages.json --stages
+```
+
+It measures the mel, the encoder and the decoder (with the number of generated tokens) of one chunk of audio, the first FLEURS audio of the manifest, once for each pass.
+It writes `stages` and `memory_points` (the maximum resident set size after the load, after the warmup and after the passes).
+
+The run for the memory breakdown:
+
+```bash
+RAYON_NUM_THREADS=4 target/release/examples/bench \
+    --model model-f32.gguf --manifest manifest.json -o rust_f32_pause.json --pause-after-warmup
+```
+
+After the warmup it prints the process id to the standard error and waits for a line on the standard input.
+While it waits, run `vmmap --summary <pid>` from another terminal, then press Enter in the first one.
+`--pause-after-warmup` also works with `--stages`.
+
 ## Result JSON
 
 All implementations write this form.
@@ -143,7 +186,7 @@ A process of one implementation writes one file; speech.cpp writes one file for 
 | --- | --- |
 | `implementation` | Name of the implementation, for example `official transformers` |
 | `precision` | `float32`, `q8`, `F32` or `Q8_0` |
-| `threads` | Number of threads |
+| `threads` | Number of threads (speech.rs writes a text instead of a number if `RAYON_NUM_THREADS` is not set) |
 | `load_seconds` | Load time of the model |
 | `warmup` | Number of warmup transcriptions |
 | `passes` | Number of passes |
