@@ -110,6 +110,22 @@ fn read_manifest(path: &Path) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
+/// The resident set size of this process at one point, in bytes.
+#[derive(Clone, Copy)]
+struct Rss {
+    /// Memory in use now.
+    current: Option<u64>,
+    /// The maximum so far (`getrusage`), which never goes down.
+    max: Option<u64>,
+}
+
+fn rss() -> Rss {
+    Rss {
+        current: current_rss_bytes(),
+        max: max_rss_bytes(),
+    }
+}
+
 /// The maximum resident set size of this process in bytes, or `None` where it is not measured.
 #[cfg(unix)]
 fn max_rss_bytes() -> Option<u64> {
@@ -132,6 +148,41 @@ fn max_rss_bytes() -> Option<u64> {
 
 #[cfg(not(unix))]
 fn max_rss_bytes() -> Option<u64> {
+    None
+}
+
+/// The resident set size of this process now, in bytes, or `None` where it is not measured.
+#[cfg(target_os = "macos")]
+// libc marks its Mach bindings as deprecated in favor of the `mach2` crate; one call here does
+// not justify another dependency.
+#[allow(deprecated)]
+fn current_rss_bytes() -> Option<u64> {
+    // SAFETY: `task_info` writes at most `count` integers into the zeroed struct passed to it.
+    unsafe {
+        let mut info: libc::mach_task_basic_info = std::mem::zeroed();
+        let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
+        let status = libc::task_info(
+            libc::mach_task_self(),
+            libc::MACH_TASK_BASIC_INFO,
+            (&mut info as *mut libc::mach_task_basic_info).cast(),
+            &mut count,
+        );
+        (status == libc::KERN_SUCCESS).then_some(info.resident_size)
+    }
+}
+
+/// The resident set size of this process now, in bytes, from `/proc/self/statm` (in pages).
+#[cfg(all(unix, not(target_os = "macos")))]
+fn current_rss_bytes() -> Option<u64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    // SAFETY: `sysconf` has no preconditions.
+    let page_size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+    Some(pages * page_size)
+}
+
+#[cfg(not(unix))]
+fn current_rss_bytes() -> Option<u64> {
     None
 }
 
@@ -225,6 +276,16 @@ fn main() -> Result<()> {
             None => json!("unset (RAYON_NUM_THREADS is not set)"),
         },
     );
+    // Only a "table" run feeds the main table of `summarize.py`; the other runs are measured
+    // differently (separately loaded parts, a pause) and are listed apart.
+    let run_kind = if args.stages {
+        "stages"
+    } else if args.pause_after_warmup {
+        "paused"
+    } else {
+        "table"
+    };
+    obj.insert("run_kind".into(), json!(run_kind));
     obj.insert("warmup".into(), json!(1));
     obj.insert("passes".into(), json!(args.passes));
     obj.insert("machine".into(), machine_info());
@@ -259,13 +320,18 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// The memory points. Windows does not measure them, which the JSON says with a note.
-fn memory_points(load: Option<u64>, warmup: Option<u64>, passes: Option<u64>) -> Value {
+/// The memory points: the resident set size in use and the maximum so far after the load,
+/// after the warmup and after the passes. Windows does not measure them, which the JSON says
+/// with a note.
+fn memory_points(load: Rss, warmup: Rss, passes: Rss) -> Value {
     if cfg!(unix) {
         json!({
-            "after_load_rss_bytes": load,
-            "after_warmup_rss_bytes": warmup,
-            "after_passes_rss_bytes": passes,
+            "after_load_rss_bytes": load.current,
+            "after_warmup_rss_bytes": warmup.current,
+            "after_passes_rss_bytes": passes.current,
+            "after_load_max_rss_bytes": load.max,
+            "after_warmup_max_rss_bytes": warmup.max,
+            "after_passes_max_rss_bytes": passes.max,
         })
     } else {
         json!({"note": "memory points are not measured on this platform"})
@@ -278,7 +344,7 @@ fn run_transcriber(args: &Args, entries: &[Entry]) -> Result<Value> {
     let transcriber = Transcriber::load(&args.model)?;
     let load_seconds = t.elapsed().as_secs_f64();
     println!("load: {load_seconds:.2} s");
-    let after_load = max_rss_bytes();
+    let after_load = rss();
 
     let mut audios = Vec::new();
     for e in entries {
@@ -290,7 +356,7 @@ fn run_transcriber(args: &Args, entries: &[Entry]) -> Result<Value> {
     };
     transcriber.transcribe_samples(&audios[0], &options(&entries[0]))?;
     println!("warmup done");
-    let after_warmup = max_rss_bytes();
+    let after_warmup = rss();
     if args.pause_after_warmup {
         pause_for_vmmap()?;
     }
@@ -314,7 +380,7 @@ fn run_transcriber(args: &Args, entries: &[Entry]) -> Result<Value> {
     Ok(json!({
         "load_seconds": load_seconds,
         "runs": runs,
-        "memory_points": memory_points(after_load, after_warmup, max_rss_bytes()),
+        "memory_points": memory_points(after_load, after_warmup, rss()),
     }))
 }
 
@@ -337,7 +403,7 @@ fn run_stages(args: &Args, entries: &[Entry]) -> Result<Value> {
     drop(model);
     let load_seconds = t.elapsed().as_secs_f64();
     println!("load: {load_seconds:.2} s");
-    let after_load = max_rss_bytes();
+    let after_load = rss();
 
     let samples = read_wav_16k_mono(&entry.wav)?;
     let prompt = build_prompt(
@@ -371,7 +437,7 @@ fn run_stages(args: &Args, entries: &[Entry]) -> Result<Value> {
 
     one_pass()?;
     println!("warmup done");
-    let after_warmup = max_rss_bytes();
+    let after_warmup = rss();
     if args.pause_after_warmup {
         pause_for_vmmap()?;
     }
@@ -396,6 +462,6 @@ fn run_stages(args: &Args, entries: &[Entry]) -> Result<Value> {
         "load_seconds": load_seconds,
         "runs": [],
         "stages": stages,
-        "memory_points": memory_points(after_load, after_warmup, max_rss_bytes()),
+        "memory_points": memory_points(after_load, after_warmup, rss()),
     }))
 }
