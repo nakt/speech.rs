@@ -76,6 +76,64 @@ The time output goes to a file by the redirect of the standard error (the script
 It records the versions of torch and transformers and what `torch` reports about the matrix multiplication (the BLAS in the build settings; on macOS it is Accelerate).
 A float32 run on the CPU is slow, so use `--limit 2` and `--passes 1` for a check of the tool.
 
+## speech.cpp
+
+speech.cpp is only a comparison partner.
+The source, the build and the GGUF files live outside the repository, under `${SPEECH_RS_DATA_DIR:-~/.cache/speech-rs}`.
+Fetch with `git` and `hf` (not `curl` or `wget`), and clone into an empty directory.
+Do not run scripts of this repository inside the cloned directory.
+
+### Get and build
+
+```bash
+D=${SPEECH_RS_DATA_DIR:-~/.cache/speech-rs}
+SRC=$D/third_party/speech.cpp/c659394d7bcd912fd7e0c8721c42e3c39e428670
+mkdir -p "$SRC" && cd "$SRC"
+git clone --recurse-submodules https://github.com/nyosegawa/speech.cpp .
+git checkout c659394d7bcd912fd7e0c8721c42e3c39e428670
+git submodule update --init --recursive
+cmake -B build
+cmake --build build --config Release -j
+SPEECH_NO_UPDATE_CHECK=1 build/speech --version   # speech.cpp 0.19.0, C API 4.7
+```
+
+CMake 3.20 or later and a C++17 compiler are needed.
+On macOS the build enables Metal and Accelerate; the benchmark runs on the CPU with `--device cpu`.
+`bench_speechcpp.py` reads `GGML_ACCELERATE`, `GGML_BLAS` and the related settings from `build/CMakeCache.txt` and writes them to `matmul` in the result.
+
+### GGUF files
+
+Both files go to `$D/models/speech.cpp/cohere-transcribe-2.0-nano/`.
+
+```bash
+M=$D/models/speech.cpp/cohere-transcribe-2.0-nano
+# Q8_0: revision 4155e4a616703c5ca9c62e75b3fb73c12abaaecf of the GGUF repository
+hf download sakasegawa/cohere-transcribe-2.0-nano-GGUF cohere-transcribe-456M-v2.0-Q8_0.gguf \
+    --revision 4155e4a616703c5ca9c62e75b3fb73c12abaaecf --local-dir "$M"
+# F32: converted from the official weights (revision 5c711e69110b7a9759876fe2e1ad4d831ab7bdc8)
+cd "$SRC/reference/cohere-transcribe"
+uv run python convert.py cohere-transcribe-2.0-nano "$M"   # cohere-transcribe-456M-v2.0-F32.gguf
+```
+
+The converter downloads the pinned checkpoint through `huggingface_hub` (about 15 minutes the first time) and needs Python 3.12, which `uv` fetches.
+If the conversion does not work, use `cohere-transcribe-456M-v2.0-F16.gguf` of the same repository revision with `--precision F16` and say so in the results.
+
+### Run
+
+```bash
+python3 tools/bench/bench_speechcpp.py --manifest manifest.json \
+    --gguf "$M/cohere-transcribe-456M-v2.0-Q8_0.gguf" --precision Q8_0 \
+    --output-prefix out/speechcpp_q8 --passes 3
+```
+
+speech.cpp takes one language for each run, so the script starts one `/usr/bin/time -l build/speech asr <GGUF> --device cpu --threads 4 --language <language> --transcript-mode verbatim --format json` process for each language, with `SPEECH_NO_UPDATE_CHECK=1`.
+Each process gets the first audio of its language as the warmup, then the audios of the language for every pass.
+The GGUF is read once before each process to fill the OS cache.
+The script reads the texts from the standard output (JSON) and the load seconds and the seconds of each audio from the standard error.
+It writes `<prefix>_<language>.json` (the result JSON) and `<prefix>_<language>.time` (the output of `/usr/bin/time -l`) for each language, and prints the `--run` arguments for `summarize.py`.
+The summary takes the maximum of the peak memory and the median of the load seconds over the processes.
+If a recognition stops at the most the model writes, `speech asr` exits with 3; the script warns and keeps the result (the `stop` of each run is in the JSON).
+
 ## Result JSON
 
 All implementations write this form.
