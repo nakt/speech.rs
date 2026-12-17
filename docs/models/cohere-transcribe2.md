@@ -693,6 +693,7 @@ They are outside the scope of the first release and their tensors are listed abo
     - x86_64, on any OS (the Q8_0 kernel path is chosen by the CPU, not by the OS): a mismatch is allowed only when the official gap is below 0.05 (`X86_MAX_ALLOWED_GAP`) and the Rust token is the official second choice, that is, a swap at a near tie.
       Any other mismatch fails.
       Basis: the first mismatch of every measured x86 run was a swap to the second choice at step 7 of segment 0 of `zh_verbatim_over35`, at a gap of 0.0194 (the steps after it were not compared), so 0.05 is about 2.5 times that gap.
+      The rule relies on the fixture having at most 3 steps with an official gap below 0.05 and none of them having EOS as the first or second choice, which `near_ties_in_the_fixture_are_few_and_do_not_involve_eos` in `tests/decoder_top2_fixture.rs` asserts; if that test fails after the fixture is regenerated, review this rule.
       On x86_64 the test also runs a free greedy generation of each segment and prints the Rust and official token counts and the character error rate of each audio's final text (printed, not judged).
     - other platforms: mismatches are printed and not judged (no measurement, no criterion).
   - Measured on macOS aarch64 (M3 by hand, M1 virtual machine in CI, same values): (a) 10 of 10 segments equal, no mismatch.

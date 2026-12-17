@@ -114,6 +114,50 @@ fn fixture_matches_the_gaps_computed_from_the_official_logits() {
     }
 }
 
+/// Same value as `X86_MAX_ALLOWED_GAP` in `q8.rs`.
+const X86_MAX_ALLOWED_GAP: f64 = 0.05;
+/// `eos_token_id` in `generation_config.json` of the model revision the fixture was made from.
+const EOS_TOKEN_ID: i64 = 3;
+
+/// The x86 rule in `q8.rs` allows a swap to the official second choice at any step whose
+/// official gap is below `X86_MAX_ALLOWED_GAP`. It is safe only while such steps are few and
+/// never involve EOS (a swap there would end a segment early or never end it).
+#[test]
+fn near_ties_in_the_fixture_are_few_and_do_not_involve_eos() {
+    let review = "review the x86 rule of q8 (docs/models/cohere-transcribe2.md, \
+                  'Criterion of (a) by platform')";
+    let fixture = fixture();
+    let mut near_ties = Vec::new();
+    for audio in REFERENCE_AUDIOS {
+        for (c, chunk) in fixture["audios"][audio]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            let (gaps, top1, top2) = (
+                chunk["gap"].as_array().unwrap(),
+                ids(&chunk["top1"]),
+                ids(&chunk["top2"]),
+            );
+            for (s, gap) in gaps.iter().enumerate() {
+                if gap.as_f64().unwrap() < X86_MAX_ALLOWED_GAP {
+                    assert!(
+                        top1[s] != EOS_TOKEN_ID && top2[s] != EOS_TOKEN_ID,
+                        "{audio} chunk {c} step {s}: a near tie involves EOS; {review}"
+                    );
+                    near_ties.push((audio, c, s));
+                }
+            }
+        }
+    }
+    assert!(
+        near_ties.len() <= 3,
+        "{} near ties {near_ties:?}; {review}",
+        near_ties.len()
+    );
+}
+
 #[test]
 fn zh_verbatim_over35_chunk0_step41_has_a_gap_of_about_0_0018() {
     let gap = fixture()["audios"]["zh_verbatim_over35"][0]["gap"][41]
