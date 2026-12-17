@@ -185,7 +185,7 @@ SPEECH_RS_REQUIRE_DATA=1 cargo test -p speech-cohere-transcribe2 --test encoder 
 ```
 
 The `model-check` workflow (`.github/workflows/model-check.yml`) runs the checks that need the real Nano weights on Windows and macOS.
-It downloads the weights at a pinned revision (about 0.9 GB), verifies their SHA-256, converts them to a GGUF (f32 and q8), checks that the final texts of the six reference recordings equal the official ones, runs the q8 checks of `tests/q8.rs` (on Windows with both matrix product paths, and on macOS), and runs `speech transcribe` on an mp3 and a wav file.
+It downloads the weights at a pinned revision (about 0.9 GB), verifies their SHA-256, converts them to a GGUF (f32 and q8), checks that the final texts of the six reference recordings equal the official ones, runs the q8 checks of `tests/q8.rs` (on Windows with the default and the forced AVX2 matrix product paths, and on macOS; the default path is the 256-element one only when the runner CPU has VNNI), and runs `speech transcribe` on an mp3 and a wav file.
 It starts in three ways:
 
 - adding the `model-check` label to a pull request,
