@@ -200,6 +200,7 @@ fn print_cpu_path() {
             "Avx2" => "32-element",
             _ => "not repacked",
         };
+        // The `model-check` workflow reads `level=` from this line; keep the `level=<name>;` form.
         println!(
             "x86 cpu: avx2={avx2} fma={fma} avx512f={avx512f} avx512_vnni={avx512_vnni} \
              avx_vnni={avx_vnni}; MISTRALRS_FORCE_AVX2={force_avx2:?}; level={level}; Q8_0 path: {path}"

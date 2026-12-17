@@ -738,7 +738,8 @@ They are outside the scope of the first release and their tensors are listed abo
   - Conversion of Nano to q8 took about 1.3 s with a maximum of about 250 MB of memory.
   - Speed and memory are in [Performance](#performance).
   - The `model-check` workflow runs `tests/q8.rs` on Windows (the default path, and `MISTRALRS_FORCE_AVX2=1`) and on macOS, and judges (a) and (b).
-    The default Windows step tests the 256-element path only when the runner CPU has VNNI; on a runner without it (such as AMD EPYC 7763) both Windows steps run the 32-element path, so check the `level=` line of the `q8-Windows` artifact to see which paths a run covered.
+    The default Windows step tests the 256-element path only when the runner CPU has VNNI; on a runner without it (such as AMD EPYC 7763) both Windows steps run the 32-element path.
+    The run still passes then, because the runner CPU cannot be chosen, but a step after the default one shows a warning ("q8 256-element path not tested"); the job summary of every Windows run shows the level that the default step ran with, and the `level=` line is also in the `q8-Windows` artifact.
     `SPEECH_RS_Q8_REPORT_ONLY=1` still makes the tests print without judging (the counts of segments, steps and outputs are still asserted); `bench-windows` runs q8 with it.
   - If the judgement fails after merging on a CPU that was not measured (the Windows runner CPU changes per run; only the four CPUs above were measured), do not pass it by re-running.
     Record the list of mismatches, report it, and confirm the criterion with the user first, because a re-run cannot tell a wrong criterion from a q8 defect.
