@@ -154,6 +154,8 @@ RAYON_NUM_THREADS=4 /usr/bin/time -l target/release/examples/bench \
 - It reads the GGUF once before the load, so that the load seconds do not include the disk read, and measures `Transcriber::load`.
 - The threads come from `RAYON_NUM_THREADS`.
   If it is not set, `threads` in the JSON says so.
+- It also writes `memory_points`: the resident set size in use and the maximum so far, after the load, after the warmup and after the passes.
+  The maximum so far (`getrusage`) never goes down, so the memory in use shows what each step holds.
 - On Windows the memory points are not measured, and `memory_points` says so.
 
 The run for the stages (separate from the table, because the parts are loaded separately and the peak memory and the seconds differ):
@@ -164,7 +166,7 @@ RAYON_NUM_THREADS=4 target/release/examples/bench \
 ```
 
 It measures the mel, the encoder and the decoder (with the number of generated tokens) of one chunk of audio, the first FLEURS audio of the manifest, once for each pass.
-It writes `stages` and `memory_points` (the maximum resident set size after the load, after the warmup and after the passes).
+It writes `stages` and `memory_points`.
 
 The run for the memory breakdown:
 
@@ -195,13 +197,14 @@ A process of one implementation writes one file; speech.cpp writes one file for 
 | `files` | List of `{role, path}` of the files that were used (weights, GGUF, executable, manifest) |
 | `versions` | Versions and commits, for example `torch`, `transformers_commit` |
 | `matmul` | The matrix multiplication implementation and its version |
+| `run_kind` | speech.rs only: `table`, `stages` or `paused`; only `table` runs go into the main table |
 
-Two keys are optional and are written only by the speech.rs example in a separate run (not for the table):
+Two keys are optional and are written only by the speech.rs example:
 
 | Key | Meaning |
 | --- | --- |
 | `stages` | List of `{name, mel_seconds, encoder_seconds, decoder_seconds, decoder_tokens}` for one chunk of audio |
-| `memory_points` | `{after_load_rss_bytes, after_warmup_rss_bytes, after_passes_rss_bytes}` |
+| `memory_points` | `{after_load_rss_bytes, after_warmup_rss_bytes, after_passes_rss_bytes}` (in use) and the same keys with `max_rss_bytes` (maximum so far) |
 
 ## Summary
 
@@ -212,7 +215,8 @@ python3 tools/bench/summarize.py --manifest manifest.json \
     --output-md summary.md --output-json summary.json
 ```
 
-Each `--run` takes a result JSON and the output of `/usr/bin/time -l` of the process that wrote it.
+Each `--run` takes a result JSON and the output of `/usr/bin/time -l` of the process that wrote it, or `-` for a run without it (the speech.rs `--stages` and paused runs).
+A result whose `run_kind` is not `table` gets a row of its own, such as `speech.rs f32 (stages)`, which is left out of the main table and shown only with the stages and memory points.
 Results with the same `implementation` and `precision` are merged into one row: the peak memory is the maximum and the load time is the median of the processes.
 The script writes a Markdown table with one row for each implementation and the same values as JSON.
 It adds the SHA-256 of every file in `files`, the commits and the versions.

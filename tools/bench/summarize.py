@@ -54,12 +54,26 @@ def sha256(path: Path) -> str:
 
 
 def load_runs(run_args: list[list[str]]) -> dict[str, list[dict]]:
+    """Groups the results by implementation and precision.
+
+    A result whose `run_kind` is not "table" (the speech.rs `--stages` and paused runs) gets a
+    group of its own, so that its load time and peak memory do not mix with the table run.
+    Its time output may be "-" (none).
+    """
     groups: dict[str, list[dict]] = defaultdict(list)
     for result_path, time_path in run_args:
         result = json.loads(Path(result_path).read_text(encoding="utf-8"))
-        result["_peak_rss_bytes"] = peak_rss_bytes(Path(time_path).read_text(errors="replace"))
+        result["_peak_rss_bytes"] = (
+            None
+            if time_path == "-"
+            else peak_rss_bytes(Path(time_path).read_text(errors="replace"))
+        )
         result["_result_path"] = result_path
-        groups[f"{result['implementation']} {result['precision']}"].append(result)
+        label = f"{result['implementation']} {result['precision']}"
+        kind = result.get("run_kind", "table")
+        if kind != "table":
+            label += f" ({kind})"
+        groups[label].append(result)
     return groups
 
 
@@ -109,6 +123,7 @@ def summarize_group(
     )
     return {
         "label": label,
+        "run_kind": results[0].get("run_kind", "table"),
         "threads": results[0].get("threads"),
         "passes": len(passes),
         "rtfx_median": statistics.median(rtfx) if rtfx else None,
@@ -146,7 +161,7 @@ def render(rows: list[dict]) -> str:
         HEADER,
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    for r in rows:
+    for r in (r for r in rows if r["run_kind"] == "table"):
         out.append(
             f"| {r['label']} | {r['threads']} | {fmt(r['rtfx_median'], '.2f')} "
             f"| {fmt(r['p50_seconds'], '.2f')} | {fmt(r['p90_seconds'], '.2f')} "
@@ -193,15 +208,16 @@ def render(rows: list[dict]) -> str:
                 out.append("")
             if r["memory_points"]:
                 out += [
-                    "| After load (GiB) | After warmup (GiB) | After passes (GiB) |",
-                    "| ---: | ---: | ---: |",
+                    "| RSS (GiB) | After load | After warmup | After passes |",
+                    "| --- | ---: | ---: | ---: |",
                 ]
                 for m in r["memory_points"]:
-                    out.append(
-                        f"| {gib(m.get('after_load_rss_bytes'))} "
-                        f"| {gib(m.get('after_warmup_rss_bytes'))} "
-                        f"| {gib(m.get('after_passes_rss_bytes'))} |"
-                    )
+                    for title, suffix in (("in use", "rss_bytes"), ("max so far", "max_rss_bytes")):
+                        out.append(
+                            f"| {title} | {gib(m.get(f'after_load_{suffix}'))} "
+                            f"| {gib(m.get(f'after_warmup_{suffix}'))} "
+                            f"| {gib(m.get(f'after_passes_{suffix}'))} |"
+                        )
                 out.append("")
 
     out += ["## Files (SHA-256) and versions", ""]
