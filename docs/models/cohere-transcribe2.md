@@ -697,9 +697,9 @@ They are outside the scope of the first release and their tensors are listed abo
 - The pass of (a) is a result of this environment (macOS aarch64).
   `tests/q8.rs` judges (a) on macOS aarch64 only; on other platforms it prints each mismatch (segment, step, official top-two gap, Rust and official tokens) without judging it.
   The criteria of the other platforms, and whether (a) stays as it is (alternatives: feed the official mel to (a), or allow a flip at such a narrow step), are decided together with the x86 criterion with the user in the second half of M5.
-  (b) has no platform condition, but it needs the q8 GGUF and the model files, so it runs only where someone provides them; no automated job runs `tests/q8.rs` with the weights yet.
-  Adding the q8 conversion and `tests/q8.rs` to the model-check workflow is part of the second half of M5.
-  Until then, the only automated q8 check on other platforms is the weight-free CI test `small_model_q8_is_close_to_f32` (`tests/decoder.rs`), which bounds the relative error between f32 and q8 by 10 %.
+  (b) has no platform condition, but it needs the q8 GGUF and the model files, so it runs only where they are provided.
+  The `model-check` workflow runs `tests/q8.rs` on both OSes with `SPEECH_RS_Q8_REPORT_ONLY=1`, which prints the results of (a) and (b) without judging them.
+  Besides that, the weight-free CI test `small_model_q8_is_close_to_f32` (`tests/decoder.rs`) bounds the relative error between f32 and q8 by 10 %.
 - The dither noise (`torch_randn`) changed by one ulp with the build profile, because an optimized build merges `cos` and `sin` into one `sincos` call.
   The two calls are now kept apart with `black_box`, so the noise no longer depends on the build profile (commit 7e76f5a).
 
