@@ -77,7 +77,10 @@ fn box_muller(data: &mut [f32]) {
             let radius = (-2.0f32 * u1.ln()).sqrt();
             let theta = two_pi * u2;
             block[j] = radius * theta.cos();
-            block[j + 8] = radius * theta.sin();
+            // Optimized builds may merge `cos` and `sin` of the same argument into one
+            // `sincos` call (`__sincosf_stret` on macOS), which can differ by 1 ulp and made
+            // the mel features depend on the build profile. `black_box` keeps the calls apart.
+            block[j + 8] = radius * std::hint::black_box(theta).sin();
         }
     }
 }

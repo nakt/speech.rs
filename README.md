@@ -64,11 +64,13 @@ hf download CohereLabs/cohere-transcribe-2.0-nano \
 
 ```bash
 speech convert models/cohere-transcribe-2.0-nano -o models/cohere-transcribe-2.0-nano-f32.gguf
+speech convert models/cohere-transcribe-2.0-nano -o models/cohere-transcribe-2.0-nano-q8_0.gguf --precision q8
 ```
 
-The GGUF file holds the weights in float32 together with the model configuration and the tokenizer, so the model is a single file.
+The GGUF file holds the weights together with the model configuration and the tokenizer, so the model is a single file.
 The output for Nano is about 1.8 GB.
-`--precision` selects the weight type; only `f32` is available for now.
+With `--precision q8`, the weights of the linear layers and the token embedding are stored as 8-bit blocks (`Q8_0`) and the rest stays float32; the output for Nano is about 0.65 GB.
+`--precision` selects the weight type: `f32` (the default) or `q8`.
 The layout of the file is described in [docs/models/cohere-transcribe2.md](docs/models/cohere-transcribe2.md).
 
 ### Transcribe audio
@@ -138,6 +140,7 @@ The tests do not need the model weights.
 Most use only the small data in `fixtures/`.
 A few tests compare against large reference data (created by following [tools/reference/README.md](tools/reference/README.md)) and only do the comparison when that data exists; without it they pass and print the reason.
 The tests of the encoder, the GGUF reading and the model configuration also need the converted GGUF file: create it with `speech convert` and put it at `${SPEECH_RS_DATA_DIR:-~/.cache/speech-rs}/models/cohere-transcribe-2.0-nano/<revision>/gguf/model-f32.gguf`.
+The q8 tests (`--test q8`) use `.../gguf/model-q8_0.gguf` in the same way, and also read the audio and `samples.json` in the `tests/` directory of the model directory (`.../models/cohere-transcribe-2.0-nano/<revision>/tests/`).
 Without the file these tests pass without comparing anything.
 With `SPEECH_RS_REQUIRE_DATA=1` they fail instead when the data is missing, which tells a wrong data location apart from a skipped test.
 CI does not run these comparisons on every push.
