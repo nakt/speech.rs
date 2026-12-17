@@ -130,17 +130,35 @@ fn load_matrix(
     shape: &[usize],
     contiguous: bool,
 ) -> Result<Matrix, EncoderError> {
-    if let Some(quantized) = model.qtensor(name)? {
-        if quantized.shape().dims() != shape {
-            return Err(EncoderError::Shape {
+    load_matrix_checked(model, name, contiguous, &|dims| {
+        if dims == shape {
+            Ok(())
+        } else {
+            Err(EncoderError::Shape {
                 name: name.to_string(),
                 expected: shape.to_vec(),
-                found: quantized.shape().dims().to_vec(),
-            });
+                found: dims.to_vec(),
+            })
         }
-        return Ok(Matrix::Quantized(model.qmatmul(name)?));
+    })
+}
+
+/// Like [`load_matrix`], with the shape checked by `check`.
+///
+/// The tensor is read from the file once: the quantized tensor that was read is the operand.
+fn load_matrix_checked(
+    model: &GgufModel,
+    name: &str,
+    contiguous: bool,
+    check: &dyn Fn(&[usize]) -> Result<(), EncoderError>,
+) -> Result<Matrix, EncoderError> {
+    if let Some(quantized) = model.qtensor(name)? {
+        check(quantized.shape().dims())?;
+        return Ok(Matrix::Quantized(QMatMul::from_arc(quantized)?));
     }
-    let weight_t = load(model, name, shape)?.t()?;
+    let weight = model.tensor(name)?;
+    check(weight.dims())?;
+    let weight_t = weight.t()?;
     Ok(Matrix::F32(if contiguous {
         weight_t.contiguous()?
     } else {
@@ -612,18 +630,18 @@ impl Encoder {
         let blocks = (0..config.num_hidden_layers)
             .map(|i| Block::load(model, i, config))
             .collect::<Result<Vec<_>, _>>()?;
-        let bridge_dims = match model.qtensor(BRIDGE_NAME)? {
-            Some(quantized) => quantized.shape().dims().to_vec(),
-            None => model.tensor(BRIDGE_NAME)?.dims().to_vec(),
-        };
-        if bridge_dims.len() != 2 || bridge_dims[1] != config.hidden_size {
-            return Err(EncoderError::Shape {
-                name: BRIDGE_NAME.to_string(),
-                expected: vec![0, config.hidden_size],
-                found: bridge_dims,
-            });
-        }
-        let bridge = load_matrix(model, BRIDGE_NAME, &bridge_dims, true)?;
+        let hidden = config.hidden_size;
+        let bridge = load_matrix_checked(model, BRIDGE_NAME, true, &|dims| {
+            if dims.len() == 2 && dims[1] == hidden {
+                Ok(())
+            } else {
+                Err(EncoderError::Shape {
+                    name: BRIDGE_NAME.to_string(),
+                    expected: vec![0, hidden],
+                    found: dims.to_vec(),
+                })
+            }
+        })?;
         Ok(Self {
             config: config.clone(),
             subsampler: Subsampler::load(model, config)?,
