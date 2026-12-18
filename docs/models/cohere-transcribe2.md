@@ -832,9 +832,9 @@ Only the before and after pair inside this table is comparable.
 - In a 30 s `sample` of q8, the samples of `copy_strided_src` (copies of non-contiguous tensors) fell from 5366 to 1044 (about 80 %).
   The remaining callers are `ConvModule::forward` of the encoder (54 %), `SelfAttention::forward` (28 %), `repeat_kv` of the decoder (7 %) and `Decoder::start` (6 %).
 
-### After the subsampling change (this change)
+### After the subsampling change (pull request 13)
 
-This change did two things in the subsampling of the encoder.
+Pull request 13 changed two things in the subsampling of the encoder.
 The depthwise convolutions (`groups` equal to the number of channels) are computed by a plain Rust loop over the `f32` values of the tensor, with the channels split over `candle_core::utils::get_num_threads()` threads, instead of candle's `conv2d`.
 The subsampling is computed in fixed chunks of 64 encoder frames, with 16 frames of overlap on each side in the input mel, and the linear layer `encoder.pre_encode.out` is applied once to the joined result.
 The computation order of every output is unchanged, so the values are unchanged.
@@ -887,22 +887,22 @@ The shares of functions in the work (waiting and spinning excluded) of a 30 s `s
 ### Memory (after pull request 10)
 
 Live allocations are the bytes that the code holds; RSS also contains what malloc keeps after freeing.
-The values in this section are those of pull request 10 unless a line says that they are after this change.
-The change after it is in the section above and is summarized in the item that starts with "Addressed by this change".
+The values in this section are those of pull request 10 unless a line says that they are after pull request 13.
+The change after it is in the section above and is summarized in the item that starts with "Addressed by pull request 13".
 
 - Peak live allocation while loading (`ada06d7`): f32 3.03 GiB before and 1.66 GiB after; q8 0.78 GiB before and 0.57 GiB after.
   After all audios the live allocation is the same before and after (f32 1.671 GiB, q8 0.976 GiB).
 - At pull request 10, the peak RSS of the whole process did not fall for f32 (3.55 to 3.53 GiB).
   After that change, malloc keeps about 1.7 GB of freed large regions (`MALLOC_LARGE (empty)`) while the audios are processed, and this decides the peak; before the change these regions were reused by later allocations (265 MB), so the peak was decided by loading (not confirmed).
-- Addressed by this change, q8 and f32: the live allocation of q8 stays at 0.97 to 1.02 GiB from the end of the warmup, but at pull request 10 its RSS grew each time a longer segment was processed (0.855 GiB after loading, 1.272 after the warmup, 2.251 after a 25 s audio, 2.793 after a 44.8 s audio, 3.056 at the end, in the run of `77bf2c3`) and did not fall.
+- Addressed by pull request 13, q8 and f32: the live allocation of q8 stays at 0.97 to 1.02 GiB from the end of the warmup, but at pull request 10 its RSS grew each time a longer segment was processed (0.855 GiB after loading, 1.272 after the warmup, 2.251 after a 25 s audio, 2.793 after a 44.8 s audio, 3.056 at the end, in the run of `77bf2c3`) and did not fall.
   About 1.7 to 1.9 GiB of it was freed memory that the macOS malloc keeps (`MALLOC_LARGE (empty)`, all resident), because large temporary tensors whose size depends on the segment length, mainly the output and the work area of the first subsampling convolution ((256, 1750, 64) in f32, 115 MB for a 35 s segment), were allocated again for every segment.
   The subsampling now works on chunks of a fixed size and the depthwise convolutions use no work area of the segment length, so these temporaries are smaller and of a constant size (see the section above and `Subsampling`).
   With `memory_trace` (the live allocation is unchanged after all audios, 0.976 GiB for q8 and 1.671 GiB for f32): the RSS after all audios fell from 2.866 to 1.260 GiB for q8 and from 3.491 to 1.988 GiB for f32, so what malloc keeps (RSS minus the live allocation) fell from 1.89 to 0.28 GiB for q8 and from 1.82 to 0.32 GiB for f32.
-  The peak RSS of `bench` is in the table of this change (q8 2.96 to 1.36 GiB, f32 3.53 to 1.94 GiB).
+  The peak RSS of `bench` is in the table of pull request 13 (q8 2.96 to 1.36 GiB, f32 3.53 to 1.94 GiB).
 - Not addressed, q8: the live allocation grows by 0.415 GiB between the load and the end of the warmup, which matches the repacked copy of the `Q8_0` weights (`repacked_qs`, Q8_0x4, the same size as the original) that candle makes at the first matrix product and keeps next to the original.
   It is recorded only; whether the original can be released depends on the inside of candle.
 - The largest live allocation within a segment is in the subsampling.
-  At pull request 10 (`ada06d7` and before) it was 1.20 GiB for a 35 s segment in q8 (0.21 GiB above the live allocation at the start of the segment) and 1.90 GiB for f32; after this change it is 1.041 GiB for q8 and 1.736 GiB for f32 (`memory_trace`).
+  At pull request 10 (`ada06d7` and before) it was 1.20 GiB for a 35 s segment in q8 (0.21 GiB above the live allocation at the start of the segment) and 1.90 GiB for f32; after pull request 13 it is 1.041 GiB for q8 and 1.736 GiB for f32 (`memory_trace`).
   The encoder layers and the decoder add less than 30 MB.
 - For reference, the peak of speech.cpp Q8_0 is 0.76 GiB (its file is 0.49 GB).
 

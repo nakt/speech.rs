@@ -143,7 +143,7 @@ Five implementations, measured in the same time window (speech.rs at commit `455
 | speech.rs f32 | 12.90 | 3.04 |
 | speech.rs q8_0 | 21.96 | 3.07 |
 
-speech.rs before and after the subsampling change (this change, which lowers the memory of the encoder), measured one after the other:
+speech.rs before and after pull request 13 (the subsampling change, which lowers the memory of the encoder), measured one after the other:
 
 | Implementation | Build | RTFx | Peak RSS (GiB) |
 | --- | --- | ---: | ---: |
@@ -152,7 +152,7 @@ speech.rs before and after the subsampling change (this change, which lowers the
 | q8_0 | before (`da268d1`) | 29.05 | 2.96 |
 | q8_0 | after (`a004118`) | 29.79 | 1.36 |
 
-Before this change, the peak RSS of f32 varied from 3.03 to 3.54 GiB between launches of the same code; each row of the table above is one measurement.
+Before pull request 13, the peak RSS of f32 varied from 3.03 to 3.54 GiB between launches of the same code; each row of the table above is one measurement.
 The procedure is in [tools/bench/README.md](tools/bench/README.md), and the conditions, versions and details are in the Performance section of [docs/models/cohere-transcribe2.md](docs/models/cohere-transcribe2.md).
 
 ### Accuracy of q8
