@@ -193,6 +193,37 @@ fn pseudo_random(len: usize, seed: u64) -> Vec<f32> {
 }
 
 #[test]
+fn chunked_subsampling_matches_the_unchunked_computation() {
+    let Some(loaded) = LOADED.as_ref() else {
+        eprintln!("skipping: the converted GGUF is not available");
+        return;
+    };
+    let n_mels = loaded.encoder.config().num_mel_bins;
+    for frames in [1, 7, 8, 9, 511, 512, 513, 520, 1000, 3500] {
+        let mel = pseudo_random((frames + 1) * n_mels, 77 + frames as u64);
+        let chunked = loaded.encoder.subsampling(&mel, frames, n_mels).unwrap();
+        let whole = loaded
+            .encoder
+            .subsampling_unchunked(&mel, frames, n_mels)
+            .unwrap();
+        assert_eq!(chunked.dims(), whole.dims(), "frames {frames}");
+        let diff = (chunked - whole)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_dtype(DType::F64)
+            .unwrap()
+            .to_scalar::<f64>()
+            .unwrap();
+        assert!(diff <= 1e-5, "frames {frames}: max diff {diff:e}");
+    }
+}
+
+#[test]
 fn depthwise_conv1d_matches_candle_grouped_conv1d() {
     let (channels, kernel, padding) = (16, 9, 4);
     for length in [1, 2, 7, 8, 9, 16, 17, 24, 25, 53, 64, 65, 104] {

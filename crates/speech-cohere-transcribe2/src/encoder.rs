@@ -184,6 +184,19 @@ impl Conv2d {
     }
 }
 
+/// Encoder frames per slice of the subsampling convolutions.
+const SUBSAMPLING_CHUNK_FRAMES: usize = 64;
+/// Mel frames per encoder frame: the product of the strides of the three stride 2 convolutions.
+/// The slicing in `Subsampler::convolve_in_chunks` assumes exactly three such convolutions.
+const SUBSAMPLING_FACTOR: usize = 8;
+/// Number of stride 2 convolutions in the subsampling.
+const SUBSAMPLING_STRIDE_STEPS: usize = 3;
+/// Mel frames added before and after each slice. With three convolutions of kernel 3, stride 2
+/// and padding 1, the zero padding at the edge of a slice changes at most one output frame
+/// from that edge, so 16 mel frames (2 encoder frames, which are dropped) keep every kept frame
+/// equal to the one computed on the whole input.
+const SUBSAMPLING_OVERLAP_FRAMES: usize = 16;
+
 struct Subsampler {
     conv0: Conv2d,
     depthwise1: Conv2d,
@@ -237,7 +250,43 @@ impl Subsampler {
     }
 
     /// `x` is (1, 1, frames, mel bins). Returns (encoder frames, hidden size).
+    ///
+    /// The convolutions run on `SUBSAMPLING_CHUNK_FRAMES` encoder frames at a time, so the
+    /// temporary tensors do not grow with the length of the input. The last linear layer runs
+    /// once on the concatenated result.
     fn forward(&self, x: &Tensor) -> Result<Tensor, candle_core::Error> {
+        let flat = self.convolve_in_chunks(x)?;
+        self.out.forward(&flat)?.broadcast_add(&self.out_bias)
+    }
+
+    /// Like [`Subsampler::forward`] but runs the convolutions on the whole input at once.
+    fn forward_unchunked(&self, x: &Tensor) -> Result<Tensor, candle_core::Error> {
+        let flat = self.convs(x)?;
+        self.out.forward(&flat)?.broadcast_add(&self.out_bias)
+    }
+
+    /// Returns the (encoder frames, channels * width) input of the last linear layer.
+    fn convolve_in_chunks(&self, x: &Tensor) -> Result<Tensor, candle_core::Error> {
+        let total = x.dim(2)?;
+        let out_frames = (0..SUBSAMPLING_STRIDE_STEPS).fold(total, |n, _| halve(n));
+        let mut parts = Vec::with_capacity(out_frames.div_ceil(SUBSAMPLING_CHUNK_FRAMES));
+        let mut first = 0;
+        while first < out_frames {
+            let end = (first + SUBSAMPLING_CHUNK_FRAMES).min(out_frames);
+            // Both bounds are multiples of SUBSAMPLING_FACTOR (except the clamp at the end of
+            // the input), so output frame `first` of the whole input is output frame
+            // `first - start / SUBSAMPLING_FACTOR` of the slice.
+            let start = (SUBSAMPLING_FACTOR * first).saturating_sub(SUBSAMPLING_OVERLAP_FRAMES);
+            let stop = (SUBSAMPLING_FACTOR * end + SUBSAMPLING_OVERLAP_FRAMES).min(total);
+            let y = self.convs(&x.narrow(2, start, stop - start)?)?;
+            parts.push(y.narrow(0, first - start / SUBSAMPLING_FACTOR, end - first)?);
+            first = end;
+        }
+        Tensor::cat(&parts, 0)
+    }
+
+    /// The convolutions of one slice. Returns (frames, channels * width).
+    fn convs(&self, x: &Tensor) -> Result<Tensor, candle_core::Error> {
         let x = self.conv0.forward(x)?.silu()?;
         let x = self
             .pointwise1
@@ -249,12 +298,10 @@ impl Subsampler {
             .silu()?;
         // (1, channels, frames, width) -> (frames, channels * width), channel as the slower index.
         let (_, channels, frames, width) = x.dims4()?;
-        let x = x
-            .squeeze(0)?
+        x.squeeze(0)?
             .transpose(0, 1)?
             .contiguous()?
-            .reshape((frames, channels * width))?;
-        self.out.forward(&x)?.broadcast_add(&self.out_bias)
+            .reshape((frames, channels * width))
     }
 }
 
@@ -762,6 +809,23 @@ impl Encoder {
             &Device::Cpu,
         )?;
         Ok(self.subsampler.forward(&x)?)
+    }
+
+    /// Like [`Self::subsampling`] but runs the convolutions on the whole input at once.
+    #[doc(hidden)]
+    pub fn subsampling_unchunked(
+        &self,
+        mel: &[f32],
+        valid_frames: usize,
+        n_mels: usize,
+    ) -> Result<Tensor, EncoderError> {
+        check_mel_input(mel.len(), valid_frames, n_mels, self.config.num_mel_bins)?;
+        let x = Tensor::from_slice(
+            &mel[..valid_frames * n_mels],
+            (1, 1, valid_frames, n_mels),
+            &Device::Cpu,
+        )?;
+        Ok(self.subsampler.forward_unchunked(&x)?)
     }
 
     /// Output of the subsampling, (encoder frames, hidden size).
