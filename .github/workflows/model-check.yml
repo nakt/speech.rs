@@ -6,6 +6,9 @@
 # official token ids exactly, while on x86_64 only a swap with the official second choice at a
 # step where the official top-2 gap is below 0.05 is allowed. See the doc comment of
 # `tests/q8.rs` for the exact criteria.
+# The default Windows step tests the 256-element Q8_0 path only when the runner CPU has VNNI. The
+# runner CPU cannot be chosen, so on a runner without VNNI the run still passes, but it shows a
+# warning, and the job summary always shows the level that the default step ran with.
 #
 # It downloads about 0.9GB, so it does not run on every push. It starts on a manual run, when the
 # `model-check` label is added to a pull request, and on `v*` tag pushes.
@@ -128,6 +131,38 @@ jobs:
           mkdir -p "$RUNNER_TEMP/q8-output"
           cargo test --release -p speech-cohere-transcribe2 --test q8 -- --nocapture --test-threads=1 \
             2>&1 | tee "$RUNNER_TEMP/q8-output/q8-default.txt"
+
+      # On a runner CPU without VNNI the default step also runs the 32-element path, so this run
+      # does not test the 256-element path. The runner CPU cannot be chosen, so this only warns
+      # and writes the level to the job summary; it never fails the job.
+      - name: Show the Q8_0 level of the default q8 step
+        if: runner.os == 'Windows' && !cancelled() && steps.q8_default.conclusion != 'skipped'
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/q8-output/q8-default.txt"
+          line=""
+          if [ -f "$file" ]; then
+            # `print_cpu_path` in tests/q8.rs prints this line once per test; the first is enough.
+            line="$(grep -m1 -o 'level=[^;]*' "$file" || true)"
+          fi
+          level="${line#level=}"
+          if [ -z "$level" ]; then
+            msg="q8-default.txt is missing or has no level= line, so the Q8_0 path of the default q8 step is unknown."
+            echo "::warning title=q8 path unknown::$msg"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          msg="The default q8 step ran with level=$level."
+          echo "$msg"
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+          case "$level" in
+            Avx512Vnni | AvxVnni) ;;
+            *)
+              warn="The runner CPU has no VNNI (level=$level), so the 256-element Q8_0 path was not tested in this run. The result of the q8 steps is not changed by this."
+              echo "::warning title=q8 256-element path not tested::$warn"
+              echo "$warn" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+          esac
 
       - name: Run the q8 test (MISTRALRS_FORCE_AVX2=1)
         # Runs even when the default q8 step failed, so that both paths are measured; it is skipped
