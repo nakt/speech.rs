@@ -131,7 +131,7 @@ Decoding mp3 and m4a and resampling are done in `speech-cli`, not in the library
 
 Measured on an Apple M3 (macOS, CPU only, 4 threads) with 31 audios (28 FLEURS clips and three longer reference audios) in verbatim mode.
 RTFx is the audio seconds divided by the transcription seconds (larger is faster), and the peak RSS is the maximum resident set size of the whole process.
-The two tables below were measured in different time windows, so their values differ (for example speech.rs q8 is 22.0 in the first and 20.6 in the second) and must not be compared with each other.
+The two tables below were measured in different time windows, so their values differ (for example speech.rs q8 is 22.0 in the first and 29.1 in the second) and must not be compared with each other.
 
 Five implementations, measured in the same time window (speech.rs at commit `455ac20`, before pull request 10):
 
@@ -143,16 +143,16 @@ Five implementations, measured in the same time window (speech.rs at commit `455
 | speech.rs f32 | 12.90 | 3.04 |
 | speech.rs q8_0 | 21.96 | 3.07 |
 
-speech.rs before and after pull request 10 (the changes to memory use and speed), measured one after the other:
+speech.rs before and after pull request 13 (the subsampling change, which lowers the memory of the encoder), measured one after the other:
 
 | Implementation | Build | RTFx | Peak RSS (GiB) |
 | --- | --- | ---: | ---: |
-| f32 | before | 12.73 | 3.55 |
-| f32 | after | 14.43 | 3.53 |
-| q8_0 | before | 20.60 | 2.71 |
-| q8_0 | after | 28.61 | 2.54 |
+| f32 | before (`da268d1`) | 14.78 | 3.53 |
+| f32 | after (`a004118`) | 14.89 | 1.94 |
+| q8_0 | before (`da268d1`) | 29.05 | 2.96 |
+| q8_0 | after (`a004118`) | 29.79 | 1.36 |
 
-The peak RSS of f32 varies from 3.03 to 3.54 GiB between launches of the same code.
+Before pull request 13, the peak RSS of f32 varied from 3.03 to 3.54 GiB between launches of the same code; each row of the table above is one measurement.
 The procedure is in [tools/bench/README.md](tools/bench/README.md), and the conditions, versions and details are in the Performance section of [docs/models/cohere-transcribe2.md](docs/models/cohere-transcribe2.md).
 
 ### Accuracy of q8

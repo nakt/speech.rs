@@ -176,10 +176,26 @@ struct Conv2d {
 
 impl Conv2d {
     fn forward(&self, x: &Tensor) -> Result<Tensor, candle_core::Error> {
+        if self.groups > 1 {
+            return depthwise_conv2d(x, &self.weight, &self.bias, self.stride, self.padding);
+        }
         let y = x.conv2d(&self.weight, self.padding, self.stride, 1, self.groups)?;
         y.broadcast_add(&self.bias.reshape((1, (), 1, 1))?)
     }
 }
+
+/// Encoder frames per slice of the subsampling convolutions.
+const SUBSAMPLING_CHUNK_FRAMES: usize = 64;
+/// Mel frames per encoder frame: the product of the strides of the three stride 2 convolutions.
+/// The slicing in `Subsampler::convolve_in_chunks` assumes exactly three such convolutions.
+const SUBSAMPLING_FACTOR: usize = 8;
+/// Number of stride 2 convolutions in the subsampling.
+const SUBSAMPLING_STRIDE_STEPS: usize = 3;
+/// Mel frames added before and after each slice. With three convolutions of kernel 3, stride 2
+/// and padding 1, the zero padding at the edge of a slice changes at most one output frame
+/// from that edge, so 16 mel frames (2 encoder frames, which are dropped) keep every kept frame
+/// equal to the one computed on the whole input.
+const SUBSAMPLING_OVERLAP_FRAMES: usize = 16;
 
 struct Subsampler {
     conv0: Conv2d,
@@ -234,7 +250,43 @@ impl Subsampler {
     }
 
     /// `x` is (1, 1, frames, mel bins). Returns (encoder frames, hidden size).
+    ///
+    /// The convolutions run on `SUBSAMPLING_CHUNK_FRAMES` encoder frames at a time, so the
+    /// temporary tensors do not grow with the length of the input. The last linear layer runs
+    /// once on the concatenated result.
     fn forward(&self, x: &Tensor) -> Result<Tensor, candle_core::Error> {
+        let flat = self.convolve_in_chunks(x)?;
+        self.out.forward(&flat)?.broadcast_add(&self.out_bias)
+    }
+
+    /// Like [`Subsampler::forward`] but runs the convolutions on the whole input at once.
+    fn forward_unchunked(&self, x: &Tensor) -> Result<Tensor, candle_core::Error> {
+        let flat = self.convs(x)?;
+        self.out.forward(&flat)?.broadcast_add(&self.out_bias)
+    }
+
+    /// Returns the (encoder frames, channels * width) input of the last linear layer.
+    fn convolve_in_chunks(&self, x: &Tensor) -> Result<Tensor, candle_core::Error> {
+        let total = x.dim(2)?;
+        let out_frames = (0..SUBSAMPLING_STRIDE_STEPS).fold(total, |n, _| halve(n));
+        let mut parts = Vec::with_capacity(out_frames.div_ceil(SUBSAMPLING_CHUNK_FRAMES));
+        let mut first = 0;
+        while first < out_frames {
+            let end = (first + SUBSAMPLING_CHUNK_FRAMES).min(out_frames);
+            // Both bounds are multiples of SUBSAMPLING_FACTOR (except the clamp at the end of
+            // the input), so output frame `first` of the whole input is output frame
+            // `first - start / SUBSAMPLING_FACTOR` of the slice.
+            let start = (SUBSAMPLING_FACTOR * first).saturating_sub(SUBSAMPLING_OVERLAP_FRAMES);
+            let stop = (SUBSAMPLING_FACTOR * end + SUBSAMPLING_OVERLAP_FRAMES).min(total);
+            let y = self.convs(&x.narrow(2, start, stop - start)?)?;
+            parts.push(y.narrow(0, first - start / SUBSAMPLING_FACTOR, end - first)?);
+            first = end;
+        }
+        Tensor::cat(&parts, 0)
+    }
+
+    /// The convolutions of one slice. Returns (frames, channels * width).
+    fn convs(&self, x: &Tensor) -> Result<Tensor, candle_core::Error> {
         let x = self.conv0.forward(x)?.silu()?;
         let x = self
             .pointwise1
@@ -246,12 +298,10 @@ impl Subsampler {
             .silu()?;
         // (1, channels, frames, width) -> (frames, channels * width), channel as the slower index.
         let (_, channels, frames, width) = x.dims4()?;
-        let x = x
-            .squeeze(0)?
+        x.squeeze(0)?
             .transpose(0, 1)?
             .contiguous()?
-            .reshape((frames, channels * width))?;
-        self.out.forward(&x)?.broadcast_add(&self.out_bias)
+            .reshape((frames, channels * width))
     }
 }
 
@@ -369,6 +419,91 @@ pub fn depthwise_conv1d(
         });
     }
     acc.ok_or_else(|| candle_core::Error::Msg("kernel size is 0".into()))
+}
+
+/// Depthwise 2-D convolution (one filter per channel) with a bias.
+///
+/// `x` is (1, channels, height, width), `weight` is (channels, 1, kh, kw) and `bias` is
+/// (channels). The output is (1, channels, out_height, out_width), the same as a candle
+/// `conv2d` with `groups = channels` followed by adding the bias.
+/// Each output sums `input * weight` over the kernel rows then columns and adds the bias last,
+/// without fused multiply-add, and the channels are split across threads.
+/// candle calls a convolution per group, which is slow for a depthwise convolution.
+#[doc(hidden)]
+pub fn depthwise_conv2d(
+    x: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    stride: usize,
+    padding: usize,
+) -> Result<Tensor, candle_core::Error> {
+    let err = |message: &str| candle_core::Error::Msg(message.into());
+    let (batch, channels, height, width) = x.dims4()?;
+    let (weight_channels, weight_groups, kh, kw) = weight.dims4()?;
+    if batch != 1 || weight_channels != channels || weight_groups != 1 {
+        return Err(err(
+            "depthwise_conv2d: input and weight shapes do not match",
+        ));
+    }
+    if bias.dims() != [channels] {
+        return Err(err(
+            "depthwise_conv2d: bias must have one value per channel",
+        ));
+    }
+    if stride == 0 || kh == 0 || kw == 0 {
+        return Err(err("depthwise_conv2d: stride and kernel must be positive"));
+    }
+    let out_size = |size: usize, kernel: usize| {
+        (size + 2 * padding)
+            .checked_sub(kernel)
+            .map(|n| n / stride + 1)
+            .ok_or_else(|| err("depthwise_conv2d: padded input is smaller than the kernel"))
+    };
+    let (out_h, out_w) = (out_size(height, kh)?, out_size(width, kw)?);
+    let input = x.flatten_all()?.to_vec1::<f32>()?;
+    let weights = weight.flatten_all()?.to_vec1::<f32>()?;
+    let biases = bias.to_vec1::<f32>()?;
+    let plane = out_h * out_w;
+    let mut output = vec![0f32; channels * plane];
+    let per_thread = channels.div_ceil(candle_core::utils::get_num_threads().max(1));
+    let compute = |first: usize, out: &mut [f32]| {
+        for (offset, out_plane) in out.chunks_mut(plane).enumerate() {
+            let c = first + offset;
+            let src = &input[c * height * width..(c + 1) * height * width];
+            let filter = &weights[c * kh * kw..(c + 1) * kh * kw];
+            for oy in 0..out_h {
+                for ox in 0..out_w {
+                    let mut acc: Option<f32> = None;
+                    for ky in 0..kh {
+                        let Some(iy) = (oy * stride + ky).checked_sub(padding) else {
+                            continue;
+                        };
+                        if iy >= height {
+                            continue;
+                        }
+                        for kx in 0..kw {
+                            let Some(ix) = (ox * stride + kx).checked_sub(padding) else {
+                                continue;
+                            };
+                            if ix >= width {
+                                continue;
+                            }
+                            let term = src[iy * width + ix] * filter[ky * kw + kx];
+                            acc = Some(acc.map_or(term, |a| a + term));
+                        }
+                    }
+                    out_plane[oy * out_w + ox] = acc.unwrap_or(0.0) + biases[c];
+                }
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for (index, out) in output.chunks_mut(per_thread * plane).enumerate() {
+            let compute = &compute;
+            scope.spawn(move || compute(index * per_thread, out));
+        }
+    });
+    Tensor::from_vec(output, (1, channels, out_h, out_w), x.device())
 }
 
 struct FeedForward {
@@ -674,6 +809,23 @@ impl Encoder {
             &Device::Cpu,
         )?;
         Ok(self.subsampler.forward(&x)?)
+    }
+
+    /// Like [`Self::subsampling`] but runs the convolutions on the whole input at once.
+    #[doc(hidden)]
+    pub fn subsampling_unchunked(
+        &self,
+        mel: &[f32],
+        valid_frames: usize,
+        n_mels: usize,
+    ) -> Result<Tensor, EncoderError> {
+        check_mel_input(mel.len(), valid_frames, n_mels, self.config.num_mel_bins)?;
+        let x = Tensor::from_slice(
+            &mel[..valid_frames * n_mels],
+            (1, 1, valid_frames, n_mels),
+            &Device::Cpu,
+        )?;
+        Ok(self.subsampler.forward_unchunked(&x)?)
     }
 
     /// Output of the subsampling, (encoder frames, hidden size).

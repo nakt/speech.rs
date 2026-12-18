@@ -6,7 +6,9 @@ use std::sync::LazyLock;
 use std::time::Instant;
 
 use candle_core::{DType, Device, Tensor};
-use speech_cohere_transcribe2::encoder::{check_mel_input, depthwise_conv1d, encoder_frames};
+use speech_cohere_transcribe2::encoder::{
+    check_mel_input, depthwise_conv1d, depthwise_conv2d, encoder_frames,
+};
 use speech_cohere_transcribe2::{
     Encoder, EncoderError, GgufModel, MelConfig, configs_from_gguf, log_mel_spectrogram,
 };
@@ -191,6 +193,37 @@ fn pseudo_random(len: usize, seed: u64) -> Vec<f32> {
 }
 
 #[test]
+fn chunked_subsampling_matches_the_unchunked_computation() {
+    let Some(loaded) = LOADED.as_ref() else {
+        eprintln!("skipping: the converted GGUF is not available");
+        return;
+    };
+    let n_mels = loaded.encoder.config().num_mel_bins;
+    for frames in [1, 7, 8, 9, 511, 512, 513, 520, 1000, 3500] {
+        let mel = pseudo_random((frames + 1) * n_mels, 77 + frames as u64);
+        let chunked = loaded.encoder.subsampling(&mel, frames, n_mels).unwrap();
+        let whole = loaded
+            .encoder
+            .subsampling_unchunked(&mel, frames, n_mels)
+            .unwrap();
+        assert_eq!(chunked.dims(), whole.dims(), "frames {frames}");
+        let diff = (chunked - whole)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_dtype(DType::F64)
+            .unwrap()
+            .to_scalar::<f64>()
+            .unwrap();
+        assert!(diff <= 1e-5, "frames {frames}: max diff {diff:e}");
+    }
+}
+
+#[test]
 fn depthwise_conv1d_matches_candle_grouped_conv1d() {
     let (channels, kernel, padding) = (16, 9, 4);
     for length in [1, 2, 7, 8, 9, 16, 17, 24, 25, 53, 64, 65, 104] {
@@ -223,6 +256,71 @@ fn depthwise_conv1d_matches_candle_grouped_conv1d() {
             .unwrap();
         assert!(diff <= 1e-5, "length {length}: max diff {diff:e}");
     }
+}
+
+#[test]
+fn depthwise_conv2d_matches_candle_grouped_conv2d() {
+    let (kernel, stride, padding) = (3, 2, 1);
+    for channels in [1, 3, 256] {
+        for height in [1, 2, 3, 8, 17, 64] {
+            for width in [1, 2, 3, 8, 17, 64] {
+                let seed = (channels * 10_000 + height * 100 + width) as u64;
+                let x = Tensor::from_vec(
+                    pseudo_random(channels * height * width, seed),
+                    (1, channels, height, width),
+                    &Device::Cpu,
+                )
+                .unwrap();
+                let weight = Tensor::from_vec(
+                    pseudo_random(channels * kernel * kernel, seed + 1),
+                    (channels, 1, kernel, kernel),
+                    &Device::Cpu,
+                )
+                .unwrap();
+                let bias =
+                    Tensor::from_vec(pseudo_random(channels, seed + 2), channels, &Device::Cpu)
+                        .unwrap();
+                let expected = x
+                    .conv2d(&weight, padding, stride, 1, channels)
+                    .unwrap()
+                    .broadcast_add(&bias.reshape((1, (), 1, 1)).unwrap())
+                    .unwrap();
+                let got = depthwise_conv2d(&x, &weight, &bias, stride, padding).unwrap();
+                let context = format!("channels {channels} height {height} width {width}");
+                assert_eq!(got.dims(), expected.dims(), "{context}");
+                let diff = (got - expected)
+                    .unwrap()
+                    .abs()
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .max(0)
+                    .unwrap()
+                    .to_dtype(DType::F64)
+                    .unwrap()
+                    .to_scalar::<f64>()
+                    .unwrap();
+                assert!(diff <= 1e-5, "{context}: max diff {diff:e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn depthwise_conv2d_rejects_invalid_shapes() {
+    let device = Device::Cpu;
+    let zeros = |shape: &[usize]| Tensor::zeros(shape, DType::F32, &device).unwrap();
+    let x = zeros(&[1, 4, 8, 8]);
+    let weight = zeros(&[4, 1, 3, 3]);
+    let bias = zeros(&[4]);
+    assert!(depthwise_conv2d(&x, &weight, &bias, 2, 1).is_ok());
+    // Not 4 dimensions.
+    assert!(depthwise_conv2d(&zeros(&[4, 8, 8]), &weight, &bias, 2, 1).is_err());
+    // Channel count mismatch between input and weight, and between input and bias.
+    assert!(depthwise_conv2d(&x, &zeros(&[3, 1, 3, 3]), &bias, 2, 1).is_err());
+    assert!(depthwise_conv2d(&x, &weight, &zeros(&[3]), 2, 1).is_err());
+    // The padded input is smaller than the kernel.
+    assert!(depthwise_conv2d(&zeros(&[1, 4, 1, 1]), &weight, &bias, 2, 0).is_err());
 }
 
 #[test]
