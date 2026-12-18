@@ -176,6 +176,9 @@ struct Conv2d {
 
 impl Conv2d {
     fn forward(&self, x: &Tensor) -> Result<Tensor, candle_core::Error> {
+        if self.groups > 1 {
+            return depthwise_conv2d(x, &self.weight, &self.bias, self.stride, self.padding);
+        }
         let y = x.conv2d(&self.weight, self.padding, self.stride, 1, self.groups)?;
         y.broadcast_add(&self.bias.reshape((1, (), 1, 1))?)
     }
@@ -369,6 +372,91 @@ pub fn depthwise_conv1d(
         });
     }
     acc.ok_or_else(|| candle_core::Error::Msg("kernel size is 0".into()))
+}
+
+/// Depthwise 2-D convolution (one filter per channel) with a bias.
+///
+/// `x` is (1, channels, height, width), `weight` is (channels, 1, kh, kw) and `bias` is
+/// (channels). The output is (1, channels, out_height, out_width), the same as a candle
+/// `conv2d` with `groups = channels` followed by adding the bias.
+/// Each output sums `input * weight` over the kernel rows then columns and adds the bias last,
+/// without fused multiply-add, and the channels are split across threads.
+/// candle calls a convolution per group, which is slow for a depthwise convolution.
+#[doc(hidden)]
+pub fn depthwise_conv2d(
+    x: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    stride: usize,
+    padding: usize,
+) -> Result<Tensor, candle_core::Error> {
+    let err = |message: &str| candle_core::Error::Msg(message.into());
+    let (batch, channels, height, width) = x.dims4()?;
+    let (weight_channels, weight_groups, kh, kw) = weight.dims4()?;
+    if batch != 1 || weight_channels != channels || weight_groups != 1 {
+        return Err(err(
+            "depthwise_conv2d: input and weight shapes do not match",
+        ));
+    }
+    if bias.dims() != [channels] {
+        return Err(err(
+            "depthwise_conv2d: bias must have one value per channel",
+        ));
+    }
+    if stride == 0 || kh == 0 || kw == 0 {
+        return Err(err("depthwise_conv2d: stride and kernel must be positive"));
+    }
+    let out_size = |size: usize, kernel: usize| {
+        (size + 2 * padding)
+            .checked_sub(kernel)
+            .map(|n| n / stride + 1)
+            .ok_or_else(|| err("depthwise_conv2d: padded input is smaller than the kernel"))
+    };
+    let (out_h, out_w) = (out_size(height, kh)?, out_size(width, kw)?);
+    let input = x.flatten_all()?.to_vec1::<f32>()?;
+    let weights = weight.flatten_all()?.to_vec1::<f32>()?;
+    let biases = bias.to_vec1::<f32>()?;
+    let plane = out_h * out_w;
+    let mut output = vec![0f32; channels * plane];
+    let per_thread = channels.div_ceil(candle_core::utils::get_num_threads().max(1));
+    let compute = |first: usize, out: &mut [f32]| {
+        for (offset, out_plane) in out.chunks_mut(plane).enumerate() {
+            let c = first + offset;
+            let src = &input[c * height * width..(c + 1) * height * width];
+            let filter = &weights[c * kh * kw..(c + 1) * kh * kw];
+            for oy in 0..out_h {
+                for ox in 0..out_w {
+                    let mut acc: Option<f32> = None;
+                    for ky in 0..kh {
+                        let Some(iy) = (oy * stride + ky).checked_sub(padding) else {
+                            continue;
+                        };
+                        if iy >= height {
+                            continue;
+                        }
+                        for kx in 0..kw {
+                            let Some(ix) = (ox * stride + kx).checked_sub(padding) else {
+                                continue;
+                            };
+                            if ix >= width {
+                                continue;
+                            }
+                            let term = src[iy * width + ix] * filter[ky * kw + kx];
+                            acc = Some(acc.map_or(term, |a| a + term));
+                        }
+                    }
+                    out_plane[oy * out_w + ox] = acc.unwrap_or(0.0) + biases[c];
+                }
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for (index, out) in output.chunks_mut(per_thread * plane).enumerate() {
+            let compute = &compute;
+            scope.spawn(move || compute(index * per_thread, out));
+        }
+    });
+    Tensor::from_vec(output, (1, channels, out_h, out_w), x.device())
 }
 
 struct FeedForward {
